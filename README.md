@@ -20,7 +20,7 @@
 
 | 项目 | 要求 |
 |---|---|
-| 操作系统 | Windows 10/11（开发和测试环境）；Linux/macOS 理论上可用命令行/图形界面，但未充分验证 |
+| 操作系统 | Windows 10/11（开发和完整测试环境）；Linux 提供 `run_llama_autotune.sh` 启动脚本（需要 Python 3 + tkinter，GUI 需要图形显示） |
 | Python | 3.9+，带 tkinter |
 | llama.cpp | 带有 `llama-server.exe`，支持 `--n-cpu-moe`、`--fit`、`--load-mode`、`--threads-batch` 等较新参数（本机测试版本为 build 13304） |
 | 模型 | 单个 GGUF 文件；分片 GGUF 暂不支持 |
@@ -50,6 +50,15 @@ run_llama_autotune.bat
 py -3 llama_autotune.py
 ```
 
+Linux / macOS 终端：
+
+```bash
+chmod +x run_llama_autotune.sh
+./run_llama_autotune.sh
+```
+
+Linux 下需要 `python3` 和 tkinter（例如 Debian/Ubuntu：`sudo apt-get install python3-tk`）；无图形显示的环境请使用 `--cli` 命令行模式。
+
 界面操作步骤：
 
 1. 选择 GGUF 模型和 `llama-server.exe`，工具会自动检测模型参数和系统资源。
@@ -64,6 +73,8 @@ py -3 llama_autotune.py
 “深度调优”会额外比较加载方式、生成线程数和批处理线程数，耗时通常更长；关闭后只比较 GPU 专家分配和基础批大小候选。
 
 ### 命令行
+
+Linux 下可以直接使用 `./run_llama_autotune.sh --cli ...`，参数与下面的 PowerShell 示例完全相同。
 
 ```powershell
 py -3 llama_autotune.py --cli ^
@@ -183,11 +194,13 @@ parallel = 1
 llama-models-fast/
 ├─ llama_autotune.py           # 调优器主程序（GUI + CLI）
 ├─ run_llama_autotune.bat      # Windows 启动脚本
+├─ run_llama_autotune.sh       # Linux / macOS 启动脚本
 ├─ requirements.txt            # Python / 外部依赖说明
 ├─ docs/
 │  └─ llama_autotune_ui.png    # 界面截图
 ├─ README.md
 ├─ LICENSE
+├─ .gitattributes
 └─ .gitignore
 ```
 
