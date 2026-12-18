@@ -1,0 +1,24 @@
+# llama-models-fast dependency manifest
+#
+# Python dependencies
+# -------------------
+# llama_autotune.py uses only the Python standard library and tkinter.
+# There are no third-party packages to install with pip.
+# Running `pip install -r requirements.txt` is therefore a no-op.
+#
+# Required Python component:
+# - Python 3.9+
+# - tkinter (included with the official Windows/macOS Python installers;
+#   on Debian/Ubuntu: sudo apt-get install python3-tk)
+#
+# External dependencies (not installable with pip)
+# ------------------------------------------------
+# - llama.cpp: llama-server / llama-server.exe, recent enough to support
+#   --n-cpu-moe, --fit, --load-mode and --threads-batch
+# - A complete, single-file GGUF model
+# - NVIDIA driver and nvidia-smi (used to detect the GPU and measure free VRAM)
+# - A CUDA runtime matching the llama.cpp CUDA build. For example, the Windows
+#   CUDA 13 build used during testing requires cublas64_13.dll,
+#   cublasLt64_13.dll and cudart64_13.dll. If they are missing,
+#   `llama-server --list-devices` may show no devices and the tuner will fall
+#   back to CPU tuning.

@@ -28,6 +28,12 @@
 
 工具不会下载模型，也不包含 `llama-server.exe` 或 GGUF 文件。
 
+### 依赖文件
+
+Python 侧的依赖声明见 [requirements.txt](requirements.txt)。本工具没有第三方 Python 依赖，该文件主要记录 Python、tkinter 以及外部程序的版本要求；运行 `pip install -r requirements.txt` 不会安装任何包。
+
+如果使用 llama.cpp 的 CUDA 后端，需要与 llama.cpp 构建版本匹配的 CUDA 运行库。例如 Windows 的 CUDA 13 构建通常需要把 `cublas64_13.dll`、`cublasLt64_13.dll`、`cudart64_13.dll` 放到 `llama-server.exe` 同目录或加入 `PATH`。缺少这些文件时，`llama-server --list-devices` 可能看不到 GPU，本工具会退回 CPU 调优。
+
 ## 快速开始
 
 ### 图形界面
@@ -177,6 +183,7 @@ parallel = 1
 llama-models-fast/
 ├─ llama_autotune.py           # 调优器主程序（GUI + CLI）
 ├─ run_llama_autotune.bat      # Windows 启动脚本
+├─ requirements.txt            # Python / 外部依赖说明
 ├─ docs/
 │  └─ llama_autotune_ui.png    # 界面截图
 ├─ README.md
