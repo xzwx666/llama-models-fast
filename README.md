@@ -165,6 +165,14 @@ py -3 llama_autotune.py --cli --load-ini model.ini --section MiniCPM5-15B-A2.5B 
 
 交互模式下可用 `/exit`、`/clear`、`/chat`、`/complete`、`/help`。
 
+## 便携 EXE
+
+Release 页面提供单文件窗口版便携包（例如 `llama-models-fast-v1.1.1-portable.exe`，约 12 MB，无需安装 Python）：
+
+- 双击直接打开图形界面，不弹出 cmd 窗口；`rpc_node_config.json`、`rpc_nodes.txt` 以及默认 `llama-server.exe` / `ggml-rpc-server.exe` 探测均在 exe 同目录查找。
+- 命令行模式从终端运行（输出自动附加到当前终端）：`llama-models-fast.exe --cli --discover-rpc --no-scan-subnet --rpc-hosts 192.168.1.20:50052`。
+- 重新构建：运行 `build_exe.bat`（需要 `py -3 -m pip install pyinstaller`），输出 `dist\llama-models-fast.exe`。
+
 ## 调优原理
 
 1. **解析 GGUF**
@@ -209,7 +217,7 @@ py -3 llama_autotune.py --cli --load-ini model.ini --section MiniCPM5-15B-A2.5B 
 
 `llama.cpp` 的 RPC 后端没有内置广播发现协议，本工具通过主动探测实现：
 
-1. 生成候选地址：本机 IPv4 所在 `/24` 网段、`127.0.0.1`、`--rpc-hosts` / 界面“手工主机”、以及同目录 `rpc_nodes.txt`（每行 `host[:port]`，`#` 为注释）。
+1. 生成候选地址：本机 IPv4 所在 `/24` 网段、`--rpc-hosts` / 界面“手工主机”、以及同目录 `rpc_nodes.txt`（每行 `host[:port]`，`#` 为注释）。`localhost`、回环地址、本机网卡 IP（含主机名）会被自动跳过，本机 RPC 服务只由“本机 RPC 服务启动”单独管理。
 2. 并发 TCP 连接并发送 `ggml-rpc` 的 `RPC_CMD_HELLO`（命令字节 `14`）握手帧；按不同协议版本的 `conn_caps` 长度做兼容尝试。
 3. 只有返回合法响应（含主/次/补丁版本号与 capability flags）的端点才认定为 RPC 节点，避免把普通开放端口误判为计算节点；`flags & 0x01` 表示节点启用了本地权重缓存。
 4. 按端点去重，手工 / 文件来源优先于扫描来源；结果包含端点、协议版本、缓存开关、探测延迟和来源。

@@ -167,6 +167,7 @@ class InferenceClient:
             self.base_url + path, data=body, headers=self._headers(json_body=True), method="POST"
         )
         chunks: List[str] = []
+        reasoning_chunks: List[str] = []
         timings: Dict[str, Any] = {}
         started = time.monotonic()
         with self._opener.open(req, timeout=self.request_timeout) as resp:
@@ -187,13 +188,20 @@ class InferenceClient:
                 if isinstance(obj.get("timings"), dict):
                     timings = obj["timings"]
                 token = ""
+                reasoning = ""
                 if "choices" in obj:
                     choices = obj.get("choices") or []
                     if choices:
                         delta = choices[0].get("delta") or {}
                         token = str(delta.get("content") or "")
-                elif "content" in obj:
+                        reasoning = str(delta.get("reasoning_content") or "")
+                elif "content" in obj or "reasoning_content" in obj:
                     token = str(obj.get("content") or "")
+                    reasoning = str(obj.get("reasoning_content") or "")
+                if reasoning:
+                    reasoning_chunks.append(reasoning)
+                    if on_token:
+                        on_token(reasoning)
                 if token:
                     chunks.append(token)
                     if on_token:
@@ -204,6 +212,7 @@ class InferenceClient:
                     break
         return {
             "content": "".join(chunks),
+            "reasoning_content": "".join(reasoning_chunks),
             "timings": timings,
             "elapsed": time.monotonic() - started,
         }
@@ -234,6 +243,7 @@ class InferenceClient:
             obj = self._request_json("POST", "/completion", payload)
             result = {
                 "content": str(obj.get("content") or ""),
+                "reasoning_content": str(obj.get("reasoning_content") or ""),
                 "timings": obj.get("timings") or {},
                 "elapsed": 0.0,
             }
@@ -267,11 +277,14 @@ class InferenceClient:
             obj = self._request_json("POST", "/v1/chat/completions", payload)
             choices = obj.get("choices") or []
             content = ""
+            reasoning_content = ""
             if choices:
                 message = choices[0].get("message") or {}
                 content = str(message.get("content") or "")
+                reasoning_content = str(message.get("reasoning_content") or "")
             result = {
                 "content": content,
+                "reasoning_content": reasoning_content,
                 "timings": obj.get("timings") or {},
                 "elapsed": 0.0,
             }
@@ -310,7 +323,19 @@ class InferenceSession:
     def command_line(self) -> str:
         from llama_autotune import command_line
 
-        return command_line(self.config.build_args(self.port))
+        args = self.config.build_args(self.port)
+        masked: List[str] = []
+        hide_next = False
+        for arg in args:
+            if hide_next:
+                masked.append("***")
+                hide_next = False
+            elif arg == "--api-key":
+                masked.append(arg)
+                hide_next = True
+            else:
+                masked.append(arg)
+        return command_line(masked)
 
     def _emit(self, msg: str) -> None:
         try:

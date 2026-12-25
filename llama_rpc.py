@@ -23,6 +23,7 @@ import shlex
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -37,6 +38,18 @@ DEFAULT_RPC_PORT = 50052
 RPC_CMD_HELLO = 14
 RPC_MAX_SERVERS = 16  # GGML_RPC_MAX_SERVERS
 NODES_FILE = "rpc_nodes.txt"
+MAX_SUBNET_HOSTS = 4096
+MAX_DISCOVERY_TARGETS = 8192
+
+
+def app_base_dir() -> Path:
+    """程序资源/配置所在目录：源码模式为脚本目录，PyInstaller 单文件为 exe 所在目录。"""
+    if getattr(sys, "frozen", False):
+        try:
+            return Path(sys.executable).resolve().parent
+        except OSError:
+            pass
+    return Path(__file__).resolve().parent
 
 # 优先尝试当前 llama.cpp 的 RPC_CONN_CAPS_SIZE=24，再兼容旧版/其他实现的长度。
 _HELLO_CAPS_SIZES = (24, 0, 8, 16, 4, 32, 1, 2)
@@ -106,6 +119,14 @@ def parse_endpoint(text: str, default_port: int = DEFAULT_RPC_PORT) -> Optional[
     return (raw, default_port)
 
 
+def format_endpoint(host: str, port: int) -> str:
+    """格式化 host:port，IPv6 地址自动加方括号。"""
+    h = str(host or "").strip()
+    if ":" in h and not h.startswith("["):
+        h = f"[{h}]"
+    return f"{h}:{int(port)}"
+
+
 def parse_endpoints(
     text: str, default_port: int = DEFAULT_RPC_PORT
 ) -> List[Tuple[str, int]]:
@@ -169,7 +190,7 @@ def probe_rpc_node(
                     continue
                 latency = (time.monotonic() - t0) * 1000.0
                 return RpcNode(
-                    endpoint=f"{host}:{port}",
+                    endpoint=format_endpoint(host, port),
                     host=host,
                     port=int(port),
                     version=f"{major}.{minor}.{patch}",
@@ -233,13 +254,19 @@ def subnet_hosts(cidr: str) -> Iterable[str]:
                 break
             yield str(addr)
         return
+    host_count = max(0, net.num_addresses - 2) if net.prefixlen < 31 else net.num_addresses
+    if host_count > MAX_SUBNET_HOSTS:
+        raise ValueError(
+            f"子网 {text} 过大（约 {host_count} 个地址，上限 {MAX_SUBNET_HOSTS}），"
+            "请使用更小的子网（例如 /24）或“仅手工主机/清单”"
+        )
     for addr in net.hosts():
         yield str(addr)
 
 
 def load_nodes_file(path: Optional[str] = None) -> List[Tuple[str, int]]:
     """读取 rpc_nodes.txt：每行 host[:port]，# 开头为注释。"""
-    p = Path(path) if path else Path(__file__).resolve().parent / NODES_FILE
+    p = Path(path) if path else app_base_dir() / NODES_FILE
     if not p.is_file():
         return []
     try:
@@ -247,6 +274,51 @@ def load_nodes_file(path: Optional[str] = None) -> List[Tuple[str, int]]:
     except OSError:
         return []
     return parse_endpoints(text)
+
+
+def local_host_ips() -> Set[str]:
+    """返回本机回环与网卡 IP 地址集合，用于发现时排除本机。"""
+    ips: Set[str] = {"127.0.0.1", "::1"}
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None):
+            raw = str(info[4][0]).split("%", 1)[0]
+            try:
+                ips.add(str(ipaddress.ip_address(raw)))
+            except ValueError:
+                ips.add(raw)
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ips.add(str(ipaddress.ip_address(s.getsockname()[0])))
+    except (OSError, ValueError):
+        pass
+    return ips
+
+
+def is_local_host(host: str, local_ips: Optional[Set[str]] = None) -> bool:
+    """判断主机名 / IP 是否指向本机（含回环、localhost、本机网卡地址）。"""
+    text = str(host or "").strip().strip("[]").lower()
+    if not text:
+        return False
+    try:
+        if text == socket.gethostname().lower():
+            return True
+    except OSError:
+        pass
+    if text == "localhost" or text.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return False
+    if ip.is_loopback or ip.is_unspecified:
+        return True
+    if local_ips is None:
+        local_ips = local_host_ips()
+    return str(ip) in local_ips
 
 
 def discover_rpc_nodes(
@@ -265,9 +337,21 @@ def discover_rpc_nodes(
     - nodes_file: 默认读取脚本同目录的 rpc_nodes.txt
     - subnets: None 表示自动扫描本机 /24；[] 表示只探测 hosts/文件里的节点
     - ports: 子网扫描使用的端口列表
+    - 本机地址（localhost、127.0.0.1、本机网卡 IP）会被跳过：本机 RPC 服务由
+      「本机 RPC 服务启动」单独管理，发现只用于远端节点
     """
     targets: Dict[Tuple[str, int], str] = {}
     port_list = [int(p) for p in ports if 1 <= int(p) <= 65535] or [DEFAULT_RPC_PORT]
+    local_ips = local_host_ips()
+
+    def add_target(host: str, port: int, source: str) -> None:
+        if is_local_host(host, local_ips):
+            return
+        targets.setdefault((host, port), source)
+        if len(targets) > MAX_DISCOVERY_TARGETS:
+            raise ValueError(
+                f"扫描目标过多（超过 {MAX_DISCOVERY_TARGETS} 个），请缩小子网范围或减少端口"
+            )
 
     for item in hosts:
         raw = str(item).strip()
@@ -276,23 +360,23 @@ def discover_rpc_nodes(
         if "/" in raw:
             for h in subnet_hosts(raw):
                 for p in port_list:
-                    targets.setdefault((h, p), "manual")
+                    add_target(h, p, "manual")
         else:
             ep = parse_endpoint(raw)
             if ep:
-                targets[ep] = "manual"
+                add_target(ep[0], ep[1], "manual")
 
     for ep in load_nodes_file(nodes_file):
-        targets.setdefault(ep, "file")
+        add_target(ep[0], ep[1], "file")
 
     if subnets is None:
-        scan_nets = local_ipv4_subnets() + ["127.0.0.1/32"]
+        scan_nets = local_ipv4_subnets()
     else:
         scan_nets = list(subnets)
     for cidr in scan_nets:
         for h in subnet_hosts(cidr):
             for p in port_list:
-                targets.setdefault((h, p), "scan")
+                add_target(h, p, "scan")
 
     items = list(targets.items())
     total = len(items)
@@ -339,7 +423,7 @@ def format_rpc_endpoints(nodes: Iterable[RpcNode]) -> str:
 
 def rpc_cli_args(endpoints: str) -> List[str]:
     """生成 llama-server 的 --rpc 参数；空端点返回空列表。"""
-    eps = [f"{h}:{p}" for h, p in parse_endpoints(endpoints)][:RPC_MAX_SERVERS]
+    eps = [format_endpoint(h, p) for h, p in parse_endpoints(endpoints)][:RPC_MAX_SERVERS]
     return ["--rpc", ",".join(eps)] if eps else []
 
 

@@ -56,7 +56,9 @@ from llama_rpc import (
     RpcNode,
     RpcServerConfig,
     RpcServerSession,
+    app_base_dir,
     discover_rpc_nodes,
+    format_endpoint,
     format_rpc_endpoints,
     parse_endpoint,
     parse_endpoints,
@@ -79,12 +81,12 @@ except Exception:  # pragma: no cover - 运行环境缺少 tkinter 时
 # ---------------------------------------------------------------------------
 
 APP_NAME = "llama.cpp 自动调优器"
-APP_VERSION = "1.1"
+APP_VERSION = "1.1.1"
 
 RPC_HEALTH_INTERVAL = 4.0
 RPC_HEALTH_TIMEOUT = 0.7
 RPC_OFFLINE_THRESHOLD = 2
-RPC_CONFIG_FILE = Path(__file__).resolve().parent / "rpc_node_config.json"
+RPC_CONFIG_FILE = app_base_dir() / "rpc_node_config.json"
 
 IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
@@ -2209,7 +2211,16 @@ def _cli_discover_options(args: argparse.Namespace) -> Dict[str, Any]:
         subnets = _split_csv(args.rpc_subnet)
     else:
         subnets = None
-    ports = [int(p) for p in _split_csv(args.rpc_port)] or [DEFAULT_RPC_PORT]
+    ports: List[int] = []
+    for part in _split_csv(args.rpc_port):
+        try:
+            value = int(part)
+        except ValueError as exc:
+            raise ValueError(f"--rpc-port 包含无效端口: {part}") from exc
+        if not 1 <= value <= 65535:
+            raise ValueError(f"--rpc-port 端口超出范围: {part}")
+        ports.append(value)
+    ports = ports or [DEFAULT_RPC_PORT]
     return {
         "subnets": subnets,
         "ports": ports,
@@ -2340,13 +2351,21 @@ def run_interactive_inference(
 
 def run_cli(args: argparse.Namespace) -> int:
     if args.discover_rpc:
-        nodes = discover_rpc_nodes(**_cli_discover_options(args))
+        try:
+            nodes = discover_rpc_nodes(**_cli_discover_options(args))
+        except Exception as exc:  # noqa: BLE001
+            print(f"RPC 节点发现失败: {exc}", file=sys.stderr)
+            return 2
         _print_rpc_nodes(nodes)
         return 0
 
     rpc_endpoints = str(args.rpc or "").strip()
     if args.auto_rpc and not rpc_endpoints:
-        nodes = discover_rpc_nodes(**_cli_discover_options(args))
+        try:
+            nodes = discover_rpc_nodes(**_cli_discover_options(args))
+        except Exception as exc:  # noqa: BLE001
+            print(f"RPC 节点发现失败: {exc}", file=sys.stderr)
+            return 2
         _print_rpc_nodes(nodes)
         rpc_endpoints = format_rpc_endpoints(nodes)
 
@@ -2497,6 +2516,7 @@ class TunerApp:
         self._rpc_discover_thread: Optional[threading.Thread] = None
         self._rpc_server_session: Optional[RpcServerSession] = None
         self._rpc_server_starting = False
+        self._rpc_start_seq = 0
         self._infer_session: Optional[InferenceSession] = None
         self._infer_starting = False
         self._infer_cancel_requested = False
@@ -2568,7 +2588,7 @@ class TunerApp:
         self.chat_mode_var = tk.BooleanVar(value=True)
         self.webui_var = tk.BooleanVar(value=True)
 
-        base_dir = Path(__file__).resolve().parent
+        base_dir = app_base_dir()
         default_server = base_dir / "llama-server.exe"
         if default_server.is_file():
             self.server_var.set(str(default_server))
@@ -3380,7 +3400,7 @@ class TunerApp:
         set_state(self.rpc_start_btn, not rpc_srv_alive and bool(self.rpc_server_var.get().strip()))
         set_state(self.rpc_stop_btn, rpc_srv_alive)
 
-        discover_ok = not self._detecting and not self._rpc_discovering
+        discover_ok = not self._detecting and not self._rpc_discovering and not rpc_srv_alive
         self._apply_widget_states(self._rpc_discover_editable, discover_ok)
         set_state(self.rpc_discover_btn, discover_ok)
         set_state(self.rpc_add_btn, discover_ok)
@@ -3502,6 +3522,15 @@ class TunerApp:
 
     # ---- 日志与结果显示 -------------------------------------------------
 
+    @staticmethod
+    def _trim_text_widget(widget: Any, max_lines: int = 2000) -> None:
+        try:
+            total = int(widget.index("end-1c").split(".")[0])
+            if total > max_lines:
+                widget.delete("1.0", f"{total - max_lines + 1}.0")
+        except Exception:
+            pass
+
     def _append_log(self, text: str) -> None:
         if not text:
             return
@@ -3511,6 +3540,7 @@ class TunerApp:
         try:
             self.log_text.configure(state=tk.NORMAL)
             self.log_text.insert(tk.END, prefix + text + "\n")
+            self._trim_text_widget(self.log_text)
             self.log_text.see(tk.END)
             self.log_text.configure(state=tk.DISABLED)
         except Exception:
@@ -3545,6 +3575,7 @@ class TunerApp:
         try:
             self.infer_log_text.configure(state=tk.NORMAL)
             self.infer_log_text.insert(tk.END, text + "\n")
+            self._trim_text_widget(self.infer_log_text)
             self.infer_log_text.see(tk.END)
             self.infer_log_text.configure(state=tk.DISABLED)
         except Exception:
@@ -3556,6 +3587,7 @@ class TunerApp:
         try:
             self.rpc_log_text.configure(state=tk.NORMAL)
             self.rpc_log_text.insert(tk.END, text + "\n")
+            self._trim_text_widget(self.rpc_log_text)
             self.rpc_log_text.see(tk.END)
             self.rpc_log_text.configure(state=tk.DISABLED)
         except Exception:
@@ -4220,18 +4252,50 @@ class TunerApp:
             if results and not self._rpc_monitor_stop.is_set():
                 self._queue.put(("rpc_health_ok", results))
 
-    @staticmethod
     def _probe_node_health(
+        self,
         nodes: Sequence[RpcNode],
     ) -> List[Tuple[str, Optional[RpcNode]]]:
-        snapshot = [(n.endpoint, n.host, n.port, n.source) for n in nodes[:16]]
+        session = self._rpc_server_session
+        local_endpoint = (
+            format_endpoint(session.probe_host, session.config.port)
+            if session is not None
+            else ""
+        )
         results: List[Tuple[str, Optional[RpcNode]]] = []
-        with ThreadPoolExecutor(max_workers=min(8, max(1, len(snapshot)))) as pool:
+        remote: List[Tuple[str, str, int, str]] = []
+        for node in nodes:
+            if local_endpoint and node.endpoint == local_endpoint:
+                # 本机 RPC 服务由本进程托管，直接看进程是否存活，不再发 HELLO 探测，
+                # 避免服务日志被周期性连接/断开刷屏
+                if session is not None and session.running:
+                    results.append(
+                        (
+                            node.endpoint,
+                            RpcNode(
+                                endpoint=node.endpoint,
+                                host=node.host,
+                                port=node.port,
+                                version=node.version,
+                                flags=node.flags,
+                                cache=node.cache,
+                                latency_ms=node.latency_ms,
+                                source=node.source,
+                            ),
+                        )
+                    )
+                else:
+                    results.append((node.endpoint, None))
+                continue
+            remote.append((node.endpoint, node.host, node.port, node.source))
+        if not remote:
+            return results
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(remote)))) as pool:
             futures = {
                 pool.submit(
                     probe_rpc_node, host, port, RPC_HEALTH_TIMEOUT, source
                 ): endpoint
-                for endpoint, host, port, source in snapshot
+                for endpoint, host, port, source in remote
             }
             for fut in as_completed(futures):
                 endpoint = futures[fut]
@@ -4250,6 +4314,12 @@ class TunerApp:
         now = time.monotonic()
         state_changed = False
         transitions: List[str] = []
+        busy_endpoints: Set[str] = set()
+        if self._infer_use_rpc and (self._infer_generating or self._infer_starting):
+            busy_endpoints = {
+                format_endpoint(h, p)
+                for h, p in parse_endpoints(self._infer_rpc_endpoints)
+            }
         for endpoint, fresh in results:
             node = by_endpoint.get(endpoint)
             if node is None:
@@ -4269,6 +4339,10 @@ class TunerApp:
                     )
                     state_changed = True
             else:
+                if endpoint in busy_endpoints:
+                    # 聚合推理加载/生成期间节点忙于计算，HELLO 超时不代表离线
+                    node.failures = 0
+                    continue
                 node.failures += 1
                 if node.online and node.failures >= RPC_OFFLINE_THRESHOLD:
                     node.online = False
@@ -4398,15 +4472,21 @@ class TunerApp:
         if not cfg.server_path or not Path(cfg.server_path).is_file():
             messagebox.showwarning("缺少程序", "请选择有效的 ggml-rpc-server.exe / rpc-server.exe。", parent=self.root)
             return
+        if cfg.host not in ("127.0.0.1", "localhost", "::1"):
+            self._append_rpc_log(
+                "安全提示：RPC 协议无认证与加密，绑定非回环地址仅限可信局域网使用。"
+            )
         self._rpc_server_starting = True
+        self._rpc_start_seq += 1
+        seq = self._rpc_start_seq
         self.rpc_server_status_var.set("正在启动本机 RPC 服务…")
         self._append_rpc_log("启动本机 RPC 服务: " + cfg.command_line)
         self._update_rpc_infer_states()
         threading.Thread(
-            target=self._rpc_server_worker, args=(cfg,), name="rpc-server-start", daemon=True
+            target=self._rpc_server_worker, args=(cfg, seq), name="rpc-server-start", daemon=True
         ).start()
 
-    def _rpc_server_worker(self, cfg: RpcServerConfig) -> None:
+    def _rpc_server_worker(self, cfg: RpcServerConfig, seq: int) -> None:
         session = RpcServerSession(
             cfg,
             log=lambda m: self._queue.put(("rpc_srv_log", m)),
@@ -4414,17 +4494,35 @@ class TunerApp:
         )
         try:
             node = session.start()
-            self._rpc_server_session = session
-            self._queue.put(("rpc_srv_ok", node))
+            if seq != self._rpc_start_seq or self._closing:
+                try:
+                    session.stop()
+                except Exception:
+                    pass
+                return
+            self._queue.put(("rpc_srv_ok", node, session, seq))
         except Exception as exc:  # noqa: BLE001
             try:
                 session.stop()
             except Exception:
                 pass
-            self._queue.put(("rpc_srv_err", str(exc), traceback.format_exc()))
+            if seq != self._rpc_start_seq or self._closing:
+                return
+            self._queue.put(("rpc_srv_err", str(exc), traceback.format_exc(), seq))
 
-    def _on_rpc_server_ok(self, node: RpcNode) -> None:
+    def _on_rpc_server_ok(
+        self, node: RpcNode, session: Optional[RpcServerSession] = None, seq: Optional[int] = None
+    ) -> None:
+        if seq is not None and seq != self._rpc_start_seq:
+            if session is not None:
+                try:
+                    session.stop()
+                except Exception:
+                    pass
+            return
         self._rpc_server_starting = False
+        if session is not None:
+            self._rpc_server_session = session
         self._merge_rpc_nodes([node])
         self.rpc_server_status_var.set(f"本机 RPC 服务运行中: {node.label}")
         self._append_rpc_log(
@@ -4432,7 +4530,9 @@ class TunerApp:
         )
         self._update_rpc_infer_states()
 
-    def _on_rpc_server_err(self, message: str, tb: str) -> None:
+    def _on_rpc_server_err(self, message: str, tb: str, seq: Optional[int] = None) -> None:
+        if seq is not None and seq != self._rpc_start_seq:
+            return
         self._rpc_server_starting = False
         self.rpc_server_status_var.set("本机 RPC 服务启动失败")
         self._append_rpc_log("本机 RPC 服务启动失败: " + message)
@@ -4444,10 +4544,11 @@ class TunerApp:
 
     def _stop_rpc_server(self) -> None:
         self._rpc_server_starting = False
+        self._rpc_start_seq += 1
         session = self._rpc_server_session
         self._rpc_server_session = None
         if session is not None:
-            endpoint = f"{session.probe_host}:{session.config.port}"
+            endpoint = format_endpoint(session.probe_host, session.config.port)
             removed_ids = {
                 n.node_id for n in self._rpc_nodes if n.endpoint == endpoint
             }
@@ -4461,6 +4562,8 @@ class TunerApp:
 
     def _start_rpc_discover(self) -> None:
         if self._rpc_discovering or self._detecting:
+            return
+        if self._rpc_server_session is not None or self._rpc_server_starting:
             return
         subnet_text = self.rpc_subnet_var.get().strip()
         subnets: Optional[List[str]]
@@ -4482,7 +4585,7 @@ class TunerApp:
             f"子网 {subnet_text}" if subnet_text else "自动本机网段"
         )
         self._append_rpc_log(
-            f"开始发现 RPC 节点（{scope}），端口 {','.join(str(p) for p in ports)}"
+            f"开始发现 RPC 节点（{scope}），端口 {','.join(str(p) for p in ports)}（跳过本机地址）"
         )
         self._update_rpc_infer_states()
         self._rpc_discover_thread = threading.Thread(
@@ -4512,6 +4615,8 @@ class TunerApp:
 
     def _add_rpc_node(self) -> None:
         if self._rpc_discovering or self._detecting:
+            return
+        if self._rpc_server_session is not None or self._rpc_server_starting:
             return
         text = simpledialog.askstring(
             "添加 RPC 节点", "输入 host:port（例如 192.168.1.20:50052）：", parent=self.root
@@ -4683,6 +4788,16 @@ class TunerApp:
             if target == self._infer_rpc_endpoints:
                 if self._aggregate_pending and target == self._infer_rpc_endpoints:
                     self._aggregate_pending = False
+                return
+            if self._infer_generating and not target:
+                if not self._aggregate_pending:
+                    self._aggregate_pending = True
+                    self._append_infer_log(
+                        "已选聚合节点当前均离线，等待当前生成结束后再停止聚合推理。"
+                    )
+                    self.infer_status_var.set(
+                        "聚合推理：已选节点暂不可用，待当前生成结束后调整"
+                    )
                 return
             if not target:
                 has_selected = bool(self._aggregate_ids)
@@ -4877,6 +4992,11 @@ class TunerApp:
             port = int(self.infer_port_var.get().strip())
         except ValueError:
             port = 8080
+        if not 1 <= port <= 65535:
+            messagebox.showwarning(
+                "端口无效", "推理服务端口必须在 1-65535 之间。", parent=self.root
+            )
+            return
         self._infer_use_rpc = bool(use_rpc)
         self._infer_rpc_endpoints = eps
         self._infer_rpc_ids = ids_text
@@ -4897,21 +5017,36 @@ class TunerApp:
             + "） ---\n",
         )
         self._update_rpc_infer_states()
+        try:
+            startup_timeout = max(600.0, float(self.startup_timeout_var.get() or 600))
+        except ValueError:
+            startup_timeout = 600.0
+        try:
+            request_timeout = max(600.0, float(self.request_timeout_var.get() or 600))
+        except ValueError:
+            request_timeout = 600.0
+        webui = bool(self.webui_var.get())
         self._infer_thread = threading.Thread(
             target=self._infer_start_worker,
-            args=(cfg, server, model, port),
+            args=(
+                cfg, server, model, port, startup_timeout, request_timeout, webui
+            ),
             name="infer-start",
             daemon=True,
         )
         self._infer_thread.start()
 
-
     def _infer_start_worker(
-        self, cfg: ServerConfig, server_path: str, model_path: str, port: int
+        self,
+        cfg: ServerConfig,
+        server_path: str,
+        model_path: str,
+        port: int,
+        startup_timeout: float,
+        request_timeout: float,
+        webui: bool,
     ) -> None:
         try:
-            startup = max(600.0, float(self.startup_timeout_var.get() or 600))
-            request = max(600.0, float(self.request_timeout_var.get() or 600))
             icfg = InferenceConfig(
                 server_path=server_path,
                 model_path=model_path,
@@ -4919,9 +5054,9 @@ class TunerApp:
                 rpc_endpoints=cfg.rpc,
                 host="127.0.0.1",
                 port=port,
-                webui=bool(self.webui_var.get()),
-                startup_timeout=startup,
-                request_timeout=request,
+                webui=webui,
+                startup_timeout=startup_timeout,
+                request_timeout=request_timeout,
             )
             session = InferenceSession(
                 icfg,
@@ -5026,12 +5161,13 @@ class TunerApp:
         self._infer_generating = True
         self._update_rpc_infer_states()
         chat_mode = bool(self.chat_mode_var.get())
+        stream = bool(self.stream_var.get())
         messages = list(self._chat_messages)
         if chat_mode:
             messages.append({"role": "user", "content": text})
         threading.Thread(
             target=self._chat_worker,
-            args=(client, text, messages, self._infer_sampling(), chat_mode),
+            args=(client, text, messages, self._infer_sampling(), chat_mode, stream),
             name="chat",
             daemon=True,
         ).start()
@@ -5043,6 +5179,7 @@ class TunerApp:
         messages: List[Dict[str, str]],
         sampling: Dict[str, Any],
         chat_mode: bool,
+        stream: bool,
     ) -> None:
         buf: List[str] = []
 
@@ -5050,14 +5187,17 @@ class TunerApp:
             buf.append(token)
             self._queue.put(("infer_token", token))
 
-        stream = bool(self.stream_var.get())
         try:
             if chat_mode:
                 result = client.chat(messages, stream=stream, on_token=on_token, **sampling)
-                self._chat_messages.append({"role": "user", "content": text})
-                self._chat_messages.append({"role": "assistant", "content": "".join(buf)})
             else:
                 result = client.complete(text, stream=stream, on_token=on_token, **sampling)
+            if chat_mode:
+                reply = str(result.get("content") or result.get("reasoning_content") or "")
+                self._chat_messages.append({"role": "user", "content": text})
+                self._chat_messages.append({"role": "assistant", "content": reply})
+            if isinstance(result, dict):
+                result["_streamed"] = stream
             self._queue.put(("infer_done", result))
         except InferCancelled:
             if chat_mode:
@@ -5095,6 +5235,10 @@ class TunerApp:
                 bits.append(f"{int(timings['predicted_n'])} tokens")
         except Exception:
             pass
+        if not result.get("_streamed"):
+            text = str(result.get("content") or result.get("reasoning_content") or "")
+            if text:
+                self._append_chat(text)
         self._append_chat(" [" + " | ".join(bits) + "]\n" if bits else "\n")
         self._update_rpc_infer_states()
         if self._aggregate_pending:
@@ -5234,9 +5378,9 @@ class TunerApp:
                 elif kind == "rpc_srv_status":
                     self.rpc_server_status_var.set(str(message[1]))
                 elif kind == "rpc_srv_ok":
-                    self._on_rpc_server_ok(message[1])
+                    self._on_rpc_server_ok(*message[1:])
                 elif kind == "rpc_srv_err":
-                    self._on_rpc_server_err(message[1], message[2])
+                    self._on_rpc_server_err(*message[1:])
                 elif kind == "infer_log":
                     self._append_infer_log(str(message[1]))
                 elif kind == "infer_status":
@@ -5388,7 +5532,85 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _hide_own_console() -> None:
+    """双击启动图形界面时隐藏本进程独占的控制台窗口；从终端启动时保留终端输出。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        buf = (ctypes.c_uint32 * 8)()
+        count = kernel32.GetConsoleProcessList(buf, 8)
+        if 0 < count <= 1:
+            hwnd = kernel32.GetConsoleWindow()
+            if hwnd:
+                ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    except Exception:
+        pass
+
+
+def _setup_cli_console(allocate: bool) -> None:
+    """便携窗口版 exe 带命令行参数启动时，附加/接管控制台以便输出日志。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        import msvcrt
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetStdHandle.restype = ctypes.c_void_p
+        kernel32.GetFileType.argtypes = [ctypes.c_void_p]
+        kernel32.GetFileType.restype = ctypes.c_uint32
+        kernel32.AttachConsole.argtypes = [ctypes.c_uint32]
+        kernel32.AttachConsole.restype = ctypes.c_int
+        kernel32.AllocConsole.restype = ctypes.c_int
+
+        attached = bool(kernel32.AttachConsole(0xFFFFFFFF))  # ATTACH_PARENT_PROCESS
+        if not attached:
+            if not allocate:
+                return
+            kernel32.AllocConsole()
+        invalid = ctypes.c_void_p(-1).value
+
+        def wrap(std_id: int, mode: str, fallback: str):
+            handle = kernel32.GetStdHandle(std_id)
+            if handle not in (0, None, invalid) and kernel32.GetFileType(handle) != 0:
+                try:
+                    flags = os.O_WRONLY if "w" in mode else os.O_RDONLY
+                    fd = msvcrt.open_osfhandle(int(handle), flags)
+                    return os.fdopen(
+                        fd, mode, encoding="utf-8", errors="replace", buffering=1
+                    )
+                except Exception:
+                    pass
+            try:
+                return open(fallback, mode, encoding="utf-8", errors="replace", buffering=1)
+            except Exception:
+                return None
+
+        out = wrap(-11, "w", "CONOUT$")  # STD_OUTPUT_HANDLE
+        err = wrap(-12, "w", "CONOUT$")  # STD_ERROR_HANDLE
+        if out is not None:
+            sys.stdout = out
+        if err is not None:
+            sys.stderr = err
+        if attached:
+            inp = wrap(-10, "r", "CONIN$")  # STD_INPUT_HANDLE
+            if inp is not None:
+                sys.stdin = inp
+    except Exception:
+        pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if (
+        getattr(sys, "frozen", False)
+        and os.name == "nt"
+        and raw_args
+    ):
+        _setup_cli_console(allocate="--cli" in raw_args)
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.cli:
@@ -5398,6 +5620,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except Exception:
             pass
         return run_cli(args)
+
+    _hide_own_console()
 
     if not TK_AVAILABLE:
         print(

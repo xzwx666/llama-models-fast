@@ -11,3 +11,5 @@ Thumbs.db
 .workbuddy/
 reports/
 rpc_node_config.json
+dist/
+build/
