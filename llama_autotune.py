@@ -3,14 +3,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 xzwx666
 """
-llama.cpp 自动调优器
-====================
+llama.cpp 自动调优器 + 模型推理 / RPC 节点聚合
+=============================================
 根据 GGUF 模型参数、上下文长度和当前机器资源，自动生成候选启动配置，
 通过临时启动 llama-server 实测生成/预填充速度与显存余量，最后给出推荐参数。
 
+并支持：
+- 自动发现局域网内的 llama.cpp rpc-server / ggml-rpc-server 节点（HELLO 握手校验）
+- 将多个 RPC 节点聚合为 --rpc 端点列表，与推荐配置一起启动 llama-server
+- 直接进行文本补全 / OpenAI 兼容对话推理（含流式输出）
+
 依赖：Python 3.9+，仅使用标准库；桌面界面使用 tkinter。
 适用：Windows 上带 llama-server.exe 的 llama.cpp（支持 --n-cpu-moe、--fit、
-      --load-mode、--threads-batch 等较新参数）。
+      --load-mode、--threads-batch、--rpc 等较新参数）。
 """
 
 from __future__ import annotations
@@ -36,15 +41,33 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+import webbrowser
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from llama_infer import InferenceConfig, InferenceSession, InferCancelled
+from llama_rpc import (
+    DEFAULT_RPC_PORT,
+    NODES_FILE,
+    RPC_MAX_SERVERS,
+    RpcNode,
+    RpcServerConfig,
+    RpcServerSession,
+    discover_rpc_nodes,
+    format_rpc_endpoints,
+    parse_endpoint,
+    parse_endpoints,
+    probe_rpc_node,
+    rpc_cli_args,
+)
 
 try:  # CLI 模式即使没有 tkinter 也能使用
     import tkinter as tk
     import tkinter.font as tkfont
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
 
     TK_AVAILABLE = True
 except Exception:  # pragma: no cover - 运行环境缺少 tkinter 时
@@ -56,7 +79,12 @@ except Exception:  # pragma: no cover - 运行环境缺少 tkinter 时
 # ---------------------------------------------------------------------------
 
 APP_NAME = "llama.cpp 自动调优器"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
+
+RPC_HEALTH_INTERVAL = 4.0
+RPC_HEALTH_TIMEOUT = 0.7
+RPC_OFFLINE_THRESHOLD = 2
+RPC_CONFIG_FILE = Path(__file__).resolve().parent / "rpc_node_config.json"
 
 IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
@@ -817,6 +845,7 @@ class TuneSettings:
     batch: int = 2048
     parallel: int = 1
     section: str = ""
+    rpc: str = ""  # 逗号分隔的 RPC 端点，调优时一并接入
 
     def weights(self) -> Tuple[float, float]:
         if self.target == "chat":
@@ -865,6 +894,7 @@ class ServerConfig:
     fit_off: bool = True
     parallel: int = 1
     no_kv_offload: bool = False
+    rpc: str = ""
 
     def signature(self) -> Tuple[Any, ...]:
         return (
@@ -883,6 +913,7 @@ class ServerConfig:
             self.fit_off,
             self.parallel,
             self.no_kv_offload,
+            self.rpc,
         )
 
     def to_cli_args(self) -> List[str]:
@@ -922,6 +953,7 @@ class ServerConfig:
             args.extend(["--fit", "off"])
         if self.no_kv_offload:
             args.append("--no-kv-offload")
+        args.extend(rpc_cli_args(self.rpc))
         return args
 
     def label(self, model: ModelInfo) -> str:
@@ -943,6 +975,8 @@ class ServerConfig:
         bits.append(f"ub={self.ubatch}")
         bits.append(f"t={self.threads}/{self.threads_batch}")
         bits.append(f"load={self.load_mode}")
+        if self.rpc:
+            bits.append(f"RPC×{len(parse_endpoints(self.rpc))}")
         return " | ".join(bits)
 
 
@@ -1550,6 +1584,7 @@ class AutoTuner:
                         load_mode="mmap",
                         fit_off=True,
                         parallel=s.parallel,
+                        rpc=s.rpc,
                     )
                 )
             elif self.model.is_moe:
@@ -1580,6 +1615,7 @@ class AutoTuner:
                             load_mode="mmap",
                             fit_off=True,
                             parallel=s.parallel,
+                            rpc=s.rpc,
                         )
                     )
             else:
@@ -1603,6 +1639,7 @@ class AutoTuner:
                             load_mode="mmap",
                             fit_off=True,
                             parallel=s.parallel,
+                            rpc=s.rpc,
                         )
                     )
 
@@ -1832,6 +1869,7 @@ class AutoTuner:
             load_mode="mmap",
             fit_off=True,
             parallel=s.parallel,
+            rpc=s.rpc,
         )
         cfg.load_mode = load_mode_for(self.model, cfg, self.hw)
         return [cfg]
@@ -1852,6 +1890,8 @@ class AutoTuner:
         self._emit(f"{APP_NAME} v{APP_VERSION}")
         self._emit(f"模型: {self.model.summary()}")
         self._emit(f"资源: {self.hw.summary()}")
+        if s.rpc:
+            self._emit(f"RPC 节点: {s.rpc}（{len(parse_endpoints(s.rpc))} 个）")
         if self.hw.llama_version:
             self._emit(f"llama.cpp: {self.hw.llama_version}")
         self._emit(
@@ -1994,6 +2034,8 @@ def ini_pairs(cfg: ServerConfig, model: ModelInfo) -> List[Tuple[str, str]]:
     if cfg.no_kv_offload:
         pairs.append(("no-kv-offload", "true"))
     pairs.append(("parallel", str(cfg.parallel)))
+    if cfg.rpc:
+        pairs.append(("rpc", cfg.rpc))
     return pairs
 
 
@@ -2052,72 +2094,371 @@ def update_ini_section(path: str, section: str, content: str) -> None:
     p.write_bytes(data)
 
 
+def load_ini_section(path: str, section: str = "") -> Dict[str, str]:
+    """读取 INI 中指定分组的键值；section 为空时自动选第一个含 c 的分组。"""
+    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    sections: Dict[str, Dict[str, str]] = {}
+    current: Optional[str] = None
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("#", ";")):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            current = s[1:-1].strip().lower()
+            sections.setdefault(current, {})
+            continue
+        if current is not None and "=" in s:
+            key, value = s.split("=", 1)
+            sections[current][key.strip().lower()] = value.strip()
+    if section:
+        data = sections.get(section.strip().lower())
+        if data is None:
+            raise ValueError(f"INI 文件中找不到分组 [{section}]")
+        return data
+    for name, data in sections.items():
+        if "c" in data:
+            return data
+    raise ValueError("INI 文件中没有可用的模型配置分组")
+
+
+def config_from_ini(
+    path: str,
+    section: str = "",
+    model_path: str = "",
+    server_path: str = "",
+) -> Tuple[ServerConfig, str, str]:
+    """从模型预设 INI 还原 ServerConfig；返回 (cfg, model_path, server_path)。"""
+    data = load_ini_section(path, section)
+
+    def get_int(key: str, default: int) -> int:
+        try:
+            return int(str(data.get(key, default)).strip())
+        except ValueError:
+            return default
+
+    def get_bool(key: str, default: bool) -> bool:
+        value = str(data.get(key, "")).strip().lower()
+        if value in ("1", "true", "on", "yes"):
+            return True
+        if value in ("0", "false", "off", "no"):
+            return False
+        return default
+
+    cpu_moe = get_bool("cpu-moe", False)
+    n_cpu_moe: Optional[int] = None
+    if "n-cpu-moe" in data:
+        try:
+            n_cpu_moe = int(data["n-cpu-moe"])
+        except ValueError:
+            n_cpu_moe = None
+
+    cfg = ServerConfig(
+        ctx=get_int("c", 262144),
+        ngl=get_int("n-gpu-layers", 99),
+        n_cpu_moe=n_cpu_moe,
+        cpu_moe=cpu_moe,
+        kv_k=str(data.get("cache-type-k", "q8_0")).strip(),
+        kv_v=str(data.get("cache-type-v", "q8_0")).strip(),
+        flash_attn=get_bool("flash-attn", True),
+        batch=get_int("batch-size", 2048),
+        ubatch=get_int("ubatch-size", 512),
+        threads=get_int("threads", 8),
+        threads_batch=get_int("threads-batch", 8),
+        load_mode=str(data.get("load-mode", "mmap")).strip(),
+        fit_off=get_bool("fit", True),
+        parallel=get_int("parallel", 1),
+        no_kv_offload=get_bool("no-kv-offload", False),
+        rpc=str(data.get("rpc", "")).strip(),
+    )
+    return cfg, str(data.get("model", model_path) or model_path), str(
+        data.get("server", server_path) or server_path
+    )
+
+
 # ---------------------------------------------------------------------------
 # 头less CLI
 # ---------------------------------------------------------------------------
 
 
-def run_cli(args: argparse.Namespace) -> int:
-    if not args.model or not args.server:
-        print("CLI 模式需要同时提供 --model 和 --server", file=sys.stderr)
-        return 2
-    try:
-        model = parse_gguf(args.model)
-    except Exception as exc:  # noqa: BLE001
-        print(f"读取模型失败: {exc}", file=sys.stderr)
-        return 2
-    hw = detect_hardware(args.server)
-    settings = TuneSettings(
-        server_path=str(Path(args.server).resolve()),
-        model_path=str(Path(args.model).resolve()),
-        ctx=args.ctx,
-        kv_type=args.kv,
-        target=args.target,
-        safety_mb=args.safety_mb,
-        prefill_tokens=args.prefill_tokens,
-        gen_tokens=args.gen_tokens,
-        repeats=args.repeats,
-        deep=not args.quick,
+def _split_csv(text: Optional[str]) -> List[str]:
+    if not text:
+        return []
+    return [part.strip() for part in re.split(r"[,;\s]+", text) if part.strip()]
+
+
+def _print_rpc_nodes(nodes: Sequence[RpcNode]) -> None:
+    if not nodes:
+        print("未发现 RPC 节点。请确认远端已运行 ggml-rpc-server / rpc-server -H 0.0.0.0 -p 50052，")
+        print("并放通防火墙端口；也可使用 --rpc-hosts 或 rpc_nodes.txt 指定节点。")
+        return
+    print(f"发现 {len(nodes)} 个 RPC 节点：")
+    for node in nodes:
+        print(
+            f"  {node.endpoint:<28} 协议 v{node.version or '?':<10}"
+            f" cache={'on' if node.cache else 'off':<4}"
+            f" {node.latency_ms:>6.1f} ms  来源 {node.source}"
+        )
+    print("聚合参数: --rpc " + format_rpc_endpoints(nodes))
+
+
+def _cli_discover_options(args: argparse.Namespace) -> Dict[str, Any]:
+    subnets: Optional[List[str]]
+    if args.no_scan_subnet:
+        subnets = []
+    elif args.rpc_subnet:
+        subnets = _split_csv(args.rpc_subnet)
+    else:
+        subnets = None
+    ports = [int(p) for p in _split_csv(args.rpc_port)] or [DEFAULT_RPC_PORT]
+    return {
+        "subnets": subnets,
+        "ports": ports,
+        "hosts": _split_csv(args.rpc_hosts),
+        "nodes_file": args.rpc_file,
+        "timeout": args.rpc_timeout,
+    }
+
+
+def _print_timings(result: Dict[str, Any]) -> None:
+    timings = result.get("timings") or {}
+    gen = timings.get("predicted_per_second")
+    prompt = timings.get("prompt_per_second")
+    n_predict = timings.get("predicted_n")
+    bits: List[str] = []
+    if gen:
+        bits.append(f"生成 {float(gen):.2f} t/s")
+    if prompt:
+        bits.append(f"预填充 {float(prompt):.1f} t/s")
+    if n_predict:
+        bits.append(f"{int(n_predict)} tokens")
+    if result.get("elapsed"):
+        bits.append(f"耗时 {float(result['elapsed']):.2f}s")
+    if bits:
+        print("[" + " | ".join(bits) + "]", flush=True)
+
+
+def run_interactive_inference(
+    cfg: ServerConfig,
+    server_path: str,
+    model_path: str,
+    args: argparse.Namespace,
+) -> int:
+    """启动常驻 llama-server 并进行单次或交互式推理。"""
+    port = int(args.port) if int(args.port) > 0 else find_free_port(args.host)
+    infer_cfg = InferenceConfig(
+        server_path=server_path,
+        model_path=model_path,
+        cfg_args=ServerConfig(**{**cfg.__dict__, "rpc": ""}).to_cli_args(),
+        rpc_endpoints=cfg.rpc,
+        host=args.host,
+        port=port,
+        webui=not args.no_webui,
         startup_timeout=args.startup_timeout,
         request_timeout=args.request_timeout,
-        batch=args.batch,
-        section=args.section or "",
     )
-
-    def log(msg: str) -> None:
-        print(msg, flush=True)
-
-    tuner = AutoTuner(settings, model, hw, log=log, status=lambda _msg: None)
+    session = InferenceSession(infer_cfg)
     try:
-        best = tuner.run()
-    except TuneCancelled:
-        log("已取消。")
-        return 130
-    except Exception as exc:  # noqa: BLE001
-        print(f"调优失败: {exc}", file=sys.stderr)
-        return 1
+        try:
+            info = session.start()
+        except Exception as exc:  # noqa: BLE001
+            print(f"启动推理服务失败: {exc}", file=sys.stderr)
+            return 1
+        print(f"API 地址: {info['url']}")
+        if cfg.rpc:
+            print(f"聚合 RPC 节点: {cfg.rpc}")
+        client = session.new_client()
+        sampling = {
+            "temperature": args.temp,
+            "top_p": args.top_p,
+            "max_tokens": args.max_tokens,
+        }
+        if args.prompt is not None:
+            print()
+            if args.chat:
+                messages = [{"role": "user", "content": args.prompt}]
+                result = client.chat(messages, **sampling, stream=True, on_token=lambda t: print(t, end="", flush=True))
+            else:
+                result = client.complete(args.prompt, **sampling, stream=True, on_token=lambda t: print(t, end="", flush=True))
+            print()
+            _print_timings(result)
+            return 0
 
-    cfg: ServerConfig = best["config"]
+        print("交互式推理：直接输入内容并回车；/exit 退出，/clear 清空上下文，")
+        print("  /complete 切换补全模式，/chat 切换对话模式，/help 显示帮助。")
+        messages: List[Dict[str, str]] = []
+        complete_mode = False
+        while True:
+            try:
+                line = input("You> ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            text = line.strip()
+            if not text:
+                continue
+            if text in ("/exit", "/quit"):
+                break
+            if text == "/clear":
+                messages.clear()
+                print("上下文已清空。")
+                continue
+            if text == "/complete":
+                complete_mode = True
+                print("已切换到文本补全模式。")
+                continue
+            if text == "/chat":
+                complete_mode = False
+                print("已切换到对话模式。")
+                continue
+            if text == "/help":
+                print("/exit 退出 | /clear 清空上下文 | /chat 对话模式 | /complete 补全模式")
+                continue
+            print("Assistant> ", end="", flush=True)
+            try:
+                if complete_mode:
+                    result = client.complete(text, **sampling, stream=True, on_token=lambda t: print(t, end="", flush=True))
+                else:
+                    messages.append({"role": "user", "content": text})
+                    buf: List[str] = []
+                    result = client.chat(
+                        messages,
+                        **sampling,
+                        stream=True,
+                        on_token=lambda t, b=buf: (b.append(t), print(t, end="", flush=True)),
+                    )
+                    messages.append({"role": "assistant", "content": "".join(buf)})
+                print()
+                _print_timings(result)
+            except InferCancelled:
+                print("\n已停止生成。")
+            except Exception as exc:  # noqa: BLE001
+                print(f"\n推理失败: {exc}")
+    finally:
+        session.stop()
+    return 0
+
+
+def run_cli(args: argparse.Namespace) -> int:
+    if args.discover_rpc:
+        nodes = discover_rpc_nodes(**_cli_discover_options(args))
+        _print_rpc_nodes(nodes)
+        return 0
+
+    rpc_endpoints = str(args.rpc or "").strip()
+    if args.auto_rpc and not rpc_endpoints:
+        nodes = discover_rpc_nodes(**_cli_discover_options(args))
+        _print_rpc_nodes(nodes)
+        rpc_endpoints = format_rpc_endpoints(nodes)
+
+    model_path = args.model or ""
+    server_path = args.server or ""
+    settings: Optional[TuneSettings] = None
+    cfg: Optional[ServerConfig] = None
+    model: Optional[ModelInfo] = None
+
+    if args.load_ini:
+        try:
+            cfg, ini_model, ini_server = config_from_ini(
+                args.load_ini, args.section or "", model_path, server_path
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"读取预设 INI 失败: {exc}", file=sys.stderr)
+            return 2
+        model_path = model_path or ini_model
+        server_path = server_path or ini_server
+        if not model_path or not server_path:
+            print("需要 --model 和 --server（或写入 INI 的 model/server 字段）", file=sys.stderr)
+            return 2
+        if cfg.rpc and not rpc_endpoints:
+            rpc_endpoints = cfg.rpc
+        cfg = ServerConfig(**{**cfg.__dict__, "rpc": rpc_endpoints})
+        try:
+            model = parse_gguf(model_path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"读取模型失败: {exc}", file=sys.stderr)
+            return 2
+        hw = detect_hardware(server_path)
+        settings = TuneSettings(
+            server_path=str(Path(server_path).resolve()),
+            model_path=str(Path(model_path).resolve()),
+            ctx=cfg.ctx,
+            kv_type=cfg.kv_k,
+            section=args.section or "",
+            rpc=cfg.rpc,
+        )
+    else:
+        if not model_path or not server_path:
+            print("CLI 模式需要同时提供 --model 和 --server（或用 --load-ini 加载预设）", file=sys.stderr)
+            return 2
+        try:
+            model = parse_gguf(model_path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"读取模型失败: {exc}", file=sys.stderr)
+            return 2
+        hw = detect_hardware(server_path)
+        settings = TuneSettings(
+            server_path=str(Path(server_path).resolve()),
+            model_path=str(Path(model_path).resolve()),
+            ctx=args.ctx,
+            kv_type=args.kv,
+            target=args.target,
+            safety_mb=args.safety_mb,
+            prefill_tokens=args.prefill_tokens,
+            gen_tokens=args.gen_tokens,
+            repeats=args.repeats,
+            deep=not args.quick,
+            startup_timeout=args.startup_timeout,
+            request_timeout=args.request_timeout,
+            batch=args.batch,
+            section=args.section or "",
+            rpc=rpc_endpoints,
+        )
+
+        def log(msg: str) -> None:
+            print(msg, flush=True)
+
+        tuner = AutoTuner(settings, model, hw, log=log, status=lambda _msg: None)
+        try:
+            best = tuner.run()
+        except TuneCancelled:
+            log("已取消。")
+            return 130
+        except Exception as exc:  # noqa: BLE001
+            print(f"调优失败: {exc}", file=sys.stderr)
+            return 1
+        cfg = ServerConfig(**{**best["config"].__dict__, "rpc": rpc_endpoints})
+
+    assert cfg is not None and model is not None and settings is not None
     section = ui_or_default_section(settings, model)
-    print()
-    print("----- 直接启动命令 -----")
-    print(build_command(settings.server_path, settings.model_path, cfg))
-    print()
-    print("----- 预设 INI 片段 -----")
-    print(build_ini_section(section, cfg, model))
+    if not args.infer:
+        print()
+        print("----- 直接启动命令 -----")
+        print(build_command(settings.server_path, settings.model_path, cfg))
+        print()
+        print("----- 预设 INI 片段 -----")
+        print(build_ini_section(section, cfg, model))
+        if args.write_ini:
+            try:
+                update_ini_section(
+                    args.write_ini,
+                    section,
+                    build_ini_section(section, cfg, model),
+                )
+                print()
+                print(f"已写入 {args.write_ini} 的 [{section}]，其他分组保持不变。")
+            except Exception as exc:  # noqa: BLE001
+                print(f"写入 INI 失败: {exc}", file=sys.stderr)
+                return 1
+        return 0
+
     if args.write_ini:
         try:
-            update_ini_section(
-                args.write_ini,
-                section,
-                build_ini_section(section, cfg, model),
-            )
-            print()
-            print(f"已写入 {args.write_ini} 的 [{section}]，其他分组保持不变。")
+            update_ini_section(args.write_ini, section, build_ini_section(section, cfg, model))
+            print(f"已写入 {args.write_ini} 的 [{section}]")
         except Exception as exc:  # noqa: BLE001
             print(f"写入 INI 失败: {exc}", file=sys.stderr)
             return 1
-    return 0
+    return run_interactive_inference(cfg, settings.server_path, settings.model_path, args)
 
 
 # ---------------------------------------------------------------------------
@@ -2148,8 +2489,40 @@ class TunerApp:
         self._cmd_text = ""
         self._ini_text = ""
         self._last_ini_dir = ""
-        self._all_editable: List[Tuple[Any, str]] = []
         self._path_widgets: List[Tuple[Any, str]] = []
+
+        # RPC 与推理状态
+        self._rpc_nodes: List[RpcNode] = []
+        self._rpc_discovering = False
+        self._rpc_discover_thread: Optional[threading.Thread] = None
+        self._rpc_server_session: Optional[RpcServerSession] = None
+        self._rpc_server_starting = False
+        self._infer_session: Optional[InferenceSession] = None
+        self._infer_starting = False
+        self._infer_cancel_requested = False
+        self._infer_generating = False
+        self._infer_use_rpc = False
+        self._infer_rpc_endpoints = ""
+        self._infer_rpc_ids = ""
+        self._infer_auto = False
+        self._aggregate_auto_resume = False
+        self._aggregate_pending = False
+        self._aggregate_restart_job: Optional[str] = None
+        self._infer_thread: Optional[threading.Thread] = None
+        self._gen_stop_event = threading.Event()
+        self._chat_messages: List[Dict[str, str]] = []
+        self._aggregate_cmd = ""
+        self._local_cmd_text = ""
+        self._loaded_ini_path = ""
+        self._rpc_health_checking = False
+        self._rpc_monitor_stop = threading.Event()
+        self._rpc_monitor_wake = threading.Event()
+        self._rpc_monitor_thread = threading.Thread(
+            target=self._rpc_monitor_loop, name="rpc-health", daemon=True
+        )
+        self._rpc_node_ids: Dict[str, str] = {}
+        self._aggregate_ids: Set[str] = set()
+        self._load_rpc_node_config()
 
         # 变量
         self.model_var = tk.StringVar(value="")
@@ -2169,21 +2542,62 @@ class TunerApp:
         self.hw_info_var = tk.StringVar(value="选择 GGUF 模型后点击“检测模型与硬件”")
         self.status_var = tk.StringVar(value="就绪")
 
-        default_server = Path(__file__).resolve().parent / "llama-server.exe"
+        self.rpc_server_var = tk.StringVar(value="")
+        self.rpc_bind_var = tk.StringVar(value="0.0.0.0")
+        self.rpc_listen_port_var = tk.StringVar(value=str(DEFAULT_RPC_PORT))
+        self.rpc_cache_var = tk.BooleanVar(value=True)
+        self.rpc_threads_var = tk.StringVar(value="")
+        self.rpc_extra_var = tk.StringVar(value="")
+        self.rpc_server_status_var = tk.StringVar(value="本机 RPC 服务未运行")
+
+        self.rpc_subnet_var = tk.StringVar(value="")
+        self.rpc_port_var = tk.StringVar(value=str(DEFAULT_RPC_PORT))
+        self.rpc_hosts_var = tk.StringVar(value="")
+        self.rpc_no_scan_var = tk.BooleanVar(value=False)
+        self.rpc_summary_var = tk.StringVar(value="未发现 RPC 节点")
+        self.aggregate_ids_var = tk.StringVar(
+            value=", ".join(sorted(self._aggregate_ids))
+        )
+        self.infer_rpc_link_var = tk.StringVar(value="聚合推理节点 ID：未配置")
+        self.infer_status_var = tk.StringVar(value="推理服务未启动")
+        self.infer_port_var = tk.StringVar(value="8080")
+        self.temp_var = tk.StringVar(value="0.7")
+        self.top_p_var = tk.StringVar(value="0.9")
+        self.max_tokens_var = tk.StringVar(value="512")
+        self.stream_var = tk.BooleanVar(value=True)
+        self.chat_mode_var = tk.BooleanVar(value=True)
+        self.webui_var = tk.BooleanVar(value=True)
+
+        base_dir = Path(__file__).resolve().parent
+        default_server = base_dir / "llama-server.exe"
         if default_server.is_file():
             self.server_var.set(str(default_server))
+        elif Path("D:/AI/llama/llama-server.exe").is_file():
+            self.server_var.set("D:/AI/llama/llama-server.exe")
+        for candidate in (base_dir / "ggml-rpc-server.exe", base_dir / "rpc-server.exe",
+                          Path("D:/AI/llama/ggml-rpc-server.exe"), Path("D:/AI/llama/rpc-server.exe")):
+            if candidate.is_file():
+                self.rpc_server_var.set(str(candidate))
+                break
 
         self._build_ui()
         self._bind_path_traces()
+        self._update_rpc_cmd()
         self._update_widget_states()
+        self.rpc_summary_var.set(self._rpc_summary_text())
         self._append_log(
             "已就绪。选择 GGUF 模型后点击“检测模型与硬件”；检测完成后才能开始自动调优。"
+        )
+        self._append_rpc_log(
+            "可在“RPC 服务与节点发现”启动本机 ggml-rpc-server，并发现/勾选局域网节点。"
+            "节点 ID 与聚合 ID 列表保存在 rpc_node_config.json。"
         )
         self._append_log(
             "调优会在本机临时启动测试服务器并实际推理，期间请勿运行其他占用显卡/CPU 的程序。"
         )
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._poll_queue)
+        self._rpc_monitor_thread.start()
 
     # ---- 样式与界面构建 -------------------------------------------------
 
@@ -2215,11 +2629,11 @@ class TunerApp:
         title_frame = ttk.Frame(outer)
         title_frame.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(
-            title_frame, text="llama.cpp 自动调优器", style="Title.TLabel"
+            title_frame, text=f"{APP_NAME} v{APP_VERSION}", style="Title.TLabel"
         ).pack(anchor=tk.W)
         ttk.Label(
             title_frame,
-            text="按模型参数、上下文长度和当前硬件资源自动跑分，生成 llama-server 启动参数。",
+            text="自动调优 llama-server 参数；自动发现并聚合 RPC 节点，直接启动模型推理。",
             style="Subtitle.TLabel",
         ).pack(anchor=tk.W, pady=(2, 0))
 
@@ -2272,6 +2686,21 @@ class TunerApp:
             style="Subtitle.TLabel",
         ).grid(row=4, column=1, columnspan=2, sticky=tk.W, padx=(10, 0), pady=(6, 0))
         paths_lf.bind("<Configure>", self._resize_wrap)
+
+        # 三界面：自动调优 / RPC 服务与节点发现 / 模型推理
+        main_nb = ttk.Notebook(outer)
+        main_nb.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+        self.main_nb = main_nb
+        tune_tab = ttk.Frame(main_nb, padding=(6, 6))
+        rpc_tab = ttk.Frame(main_nb, padding=(6, 6))
+        infer_tab = ttk.Frame(main_nb, padding=(6, 6))
+        self.tune_tab = tune_tab
+        self.rpc_tab = rpc_tab
+        self.infer_tab = infer_tab
+        main_nb.add(tune_tab, text="自动调优")
+        main_nb.add(rpc_tab, text="RPC 服务与节点发现")
+        main_nb.add(infer_tab, text="模型推理")
+        outer = tune_tab
 
         # 选项
         options = ttk.Frame(outer)
@@ -2360,14 +2789,176 @@ class TunerApp:
             row=0, column=3, sticky=tk.W
         )
 
+        # ---- 界面 2：RPC 服务启动与节点发现 ----
+        outer = rpc_tab
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2, weight=1)
+
+        rpc_server_lf = ttk.LabelFrame(outer, text="本机 RPC 服务启动", padding=(8, 5))
+        rpc_server_lf.pack(fill=tk.X, pady=(0, 6))
+        rpc_server_lf.columnconfigure(1, weight=1)
+
+        ttk.Label(rpc_server_lf, text="RPC 服务程序").grid(
+            row=0, column=0, sticky=tk.W, pady=2
+        )
+        self.rpc_server_entry = ttk.Entry(
+            rpc_server_lf, textvariable=self.rpc_server_var
+        )
+        self.rpc_server_entry.grid(row=0, column=1, sticky=tk.EW, padx=(4, 6), pady=2)
+        self.rpc_server_browse_btn = ttk.Button(
+            rpc_server_lf, text="浏览…", command=self._browse_rpc_server, width=8
+        )
+        self.rpc_server_browse_btn.grid(row=0, column=2, sticky=tk.W, pady=2)
+        self.rpc_start_btn = ttk.Button(
+            rpc_server_lf, text="启动 RPC 服务", command=self._start_rpc_server
+        )
+        self.rpc_start_btn.grid(row=0, column=3, sticky=tk.W, padx=(10, 4), pady=2)
+        self.rpc_stop_btn = ttk.Button(
+            rpc_server_lf, text="停止 RPC 服务", command=self._stop_rpc_server
+        )
+        self.rpc_stop_btn.grid(row=0, column=4, sticky=tk.W, pady=2)
+
+        ttk.Label(rpc_server_lf, text="监听地址").grid(row=1, column=0, sticky=tk.W, pady=2)
+        self.rpc_bind_entry = ttk.Entry(
+            rpc_server_lf, textvariable=self.rpc_bind_var, width=14
+        )
+        self.rpc_bind_entry.grid(row=1, column=1, sticky=tk.W, padx=(4, 10), pady=2)
+        ttk.Label(rpc_server_lf, text="端口").grid(row=1, column=2, sticky=tk.W, pady=2)
+        self.rpc_listen_port_entry = ttk.Entry(
+            rpc_server_lf, textvariable=self.rpc_listen_port_var, width=8
+        )
+        self.rpc_listen_port_entry.grid(row=1, column=3, sticky=tk.W, padx=(4, 10), pady=2)
+        self.rpc_cache_check = ttk.Checkbutton(
+            rpc_server_lf, text="本地权重缓存 (-c)", variable=self.rpc_cache_var
+        )
+        self.rpc_cache_check.grid(row=1, column=4, sticky=tk.W, pady=2)
+        ttk.Label(rpc_server_lf, text="CPU 线程").grid(row=1, column=5, sticky=tk.W, padx=(10, 0), pady=2)
+        self.rpc_threads_entry = ttk.Entry(
+            rpc_server_lf, textvariable=self.rpc_threads_var, width=6
+        )
+        self.rpc_threads_entry.grid(row=1, column=6, sticky=tk.W, padx=(4, 10), pady=2)
+        ttk.Label(rpc_server_lf, text="额外参数").grid(row=1, column=7, sticky=tk.W, pady=2)
+        self.rpc_extra_entry = ttk.Entry(
+            rpc_server_lf, textvariable=self.rpc_extra_var, width=18
+        )
+        self.rpc_extra_entry.grid(row=1, column=8, sticky=tk.EW, padx=(4, 0), pady=2)
+
+        ttk.Label(
+            rpc_server_lf, textvariable=self.rpc_server_status_var, style="Info.TLabel"
+        ).grid(row=2, column=0, columnspan=9, sticky=tk.W, pady=(4, 0))
+        self.rpc_cmd_text = tk.Text(
+            rpc_server_lf,
+            height=2,
+            wrap=tk.CHAR,
+            font=("Consolas", 9),
+            state=tk.DISABLED,
+            relief=tk.SOLID,
+            borderwidth=1,
+        )
+        self.rpc_cmd_text.grid(row=3, column=0, columnspan=9, sticky=tk.EW, pady=(4, 0))
+
+        rpc_lf = ttk.LabelFrame(outer, text="RPC 节点发现与聚合", padding=(8, 5))
+        rpc_lf.pack(fill=tk.X, pady=(0, 6))
+        rpc_lf.columnconfigure(1, weight=1)
+        rpc_lf.columnconfigure(5, weight=1)
+        rpc_lf.rowconfigure(1, weight=1)
+
+        ttk.Label(rpc_lf, text="扫描子网").grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.rpc_subnet_entry = ttk.Entry(rpc_lf, textvariable=self.rpc_subnet_var, width=20)
+        self.rpc_subnet_entry.grid(row=0, column=1, sticky=tk.EW, padx=(4, 10), pady=2)
+        ttk.Label(rpc_lf, text="端口").grid(row=0, column=2, sticky=tk.W, pady=2)
+        self.rpc_port_entry = ttk.Entry(rpc_lf, textvariable=self.rpc_port_var, width=10)
+        self.rpc_port_entry.grid(row=0, column=3, sticky=tk.W, padx=(4, 10), pady=2)
+        ttk.Label(rpc_lf, text="手工主机").grid(row=0, column=4, sticky=tk.W, pady=2)
+        self.rpc_hosts_entry = ttk.Entry(rpc_lf, textvariable=self.rpc_hosts_var)
+        self.rpc_hosts_entry.grid(row=0, column=5, sticky=tk.EW, padx=(4, 8), pady=2)
+        self.rpc_discover_btn = ttk.Button(
+            rpc_lf, text="发现 RPC 节点", command=self._start_rpc_discover
+        )
+        self.rpc_discover_btn.grid(row=0, column=6, sticky=tk.E, padx=(0, 6), pady=2)
+        self.rpc_add_btn = ttk.Button(rpc_lf, text="添加节点…", command=self._add_rpc_node)
+        self.rpc_add_btn.grid(row=0, column=7, sticky=tk.E, pady=2)
+
+        rpc_columns = ("on", "node_id", "endpoint", "status", "version", "cache", "latency", "source")
+        self.rpc_tree = ttk.Treeview(
+            rpc_lf, columns=rpc_columns, show="headings", height=4, selectmode="extended"
+        )
+        self.rpc_tree.tag_configure("offline", foreground="#8a8a8a")
+        rpc_headings = {
+            "on": ("聚合", 44, tk.CENTER),
+            "node_id": ("节点 ID", 82, tk.W),
+            "endpoint": ("端点 host:port", 165, tk.W),
+            "status": ("状态", 50, tk.CENTER),
+            "version": ("协议版本", 78, tk.CENTER),
+            "cache": ("缓存", 46, tk.CENTER),
+            "latency": ("延迟 ms", 66, tk.CENTER),
+            "source": ("来源", 58, tk.CENTER),
+        }
+        for key, (label, width, anchor) in rpc_headings.items():
+            self.rpc_tree.heading(key, text=label)
+            self.rpc_tree.column(key, width=width, minwidth=width, anchor=anchor, stretch=(key == "endpoint"))
+        self.rpc_tree.grid(row=1, column=0, columnspan=6, sticky=tk.NSEW, pady=(4, 0))
+        self.rpc_tree.bind("<Button-1>", self._on_rpc_tree_click)
+        rpc_scroll = ttk.Scrollbar(rpc_lf, orient=tk.VERTICAL, command=self.rpc_tree.yview)
+        self.rpc_tree.configure(yscrollcommand=rpc_scroll.set)
+        rpc_scroll.grid(row=1, column=6, sticky=tk.NS, pady=(4, 0))
+
+        rpc_btns = ttk.Frame(rpc_lf)
+        rpc_btns.grid(row=1, column=7, sticky=tk.N, padx=(6, 0), pady=(4, 0))
+        self.rpc_health_btn = ttk.Button(
+            rpc_btns, text="刷新状态", command=self._refresh_rpc_health, width=10
+        )
+        self.rpc_health_btn.pack(fill=tk.X, pady=1)
+        ttk.Button(rpc_btns, text="改 ID…", command=self._rename_rpc_node_id, width=10).pack(fill=tk.X, pady=1)
+        ttk.Button(rpc_btns, text="移除", command=self._remove_rpc_nodes, width=10).pack(fill=tk.X, pady=1)
+        ttk.Button(rpc_btns, text="全选", command=lambda: self._set_all_rpc_nodes(True), width=10).pack(fill=tk.X, pady=1)
+        ttk.Button(rpc_btns, text="清空", command=self._clear_rpc_nodes, width=10).pack(fill=tk.X, pady=1)
+
+        rpc_action = ttk.Frame(rpc_lf)
+        rpc_action.grid(row=2, column=0, columnspan=8, sticky=tk.EW, pady=(5, 0))
+        ttk.Label(rpc_action, textvariable=self.rpc_summary_var, style="Info.TLabel").pack(side=tk.LEFT)
+        ttk.Checkbutton(
+            rpc_action, text="仅手工主机/清单", variable=self.rpc_no_scan_var
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        self.rpc_to_infer_btn = ttk.Button(
+            rpc_action, text="用聚合节点启动推理", command=self._goto_infer_and_start
+        )
+        self.rpc_to_infer_btn.pack(side=tk.RIGHT, padx=(8, 0))
+
+        rpc_log_lf = ttk.LabelFrame(outer, text="RPC 服务与发现日志", padding=(6, 5))
+        rpc_log_lf.pack(fill=tk.BOTH, expand=True)
+        rpc_log_lf.columnconfigure(0, weight=1)
+        rpc_log_lf.rowconfigure(0, weight=1)
+        self.rpc_log_text = tk.Text(
+            rpc_log_lf,
+            width=20,
+            height=6,
+            wrap=tk.WORD,
+            font=("Consolas", 9),
+            state=tk.DISABLED,
+            relief=tk.SOLID,
+            borderwidth=1,
+        )
+        self.rpc_log_text.grid(row=0, column=0, sticky=tk.NSEW)
+        rpc_log_scroll = ttk.Scrollbar(
+            rpc_log_lf, orient=tk.VERTICAL, command=self.rpc_log_text.yview
+        )
+        self.rpc_log_text.configure(yscrollcommand=rpc_log_scroll.set)
+        rpc_log_scroll.grid(row=0, column=1, sticky=tk.NS)
+
+        # ---- 界面 1：自动调优结果与推荐输出 ----
+        outer = tune_tab
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(3, weight=1)
+
         # 结果表
-        result_lf = ttk.LabelFrame(outer, text="3. 测试结果", padding=(8, 5))
+        result_lf = ttk.LabelFrame(outer, text="测试结果", padding=(8, 5))
         result_lf.pack(fill=tk.BOTH, expand=False, pady=(0, 6))
         result_lf.columnconfigure(0, weight=1)
         result_lf.rowconfigure(0, weight=1)
         columns = ("idx", "config", "gen", "prefill", "margin", "score", "status")
         self.result_tree = ttk.Treeview(
-            result_lf, columns=columns, show="headings", height=7, selectmode="browse"
+            result_lf, columns=columns, show="headings", height=5, selectmode="browse"
         )
         headings = {
             "idx": ("#", 40, tk.CENTER),
@@ -2391,7 +2982,7 @@ class TunerApp:
         self.result_tree.tag_configure("unsafe", background="#fff4ce")
         self.result_tree.tag_configure("best", background="#dff6dd")
 
-        # 日志与输出
+        # 调优日志 + 推荐输出
         bottom = ttk.Frame(outer)
         bottom.pack(fill=tk.BOTH, expand=True)
         bottom.columnconfigure(0, weight=1)
@@ -2405,7 +2996,7 @@ class TunerApp:
         self.log_text = tk.Text(
             log_lf,
             width=20,
-            height=10,
+            height=9,
             wrap=tk.WORD,
             font=("Consolas", 9),
             state=tk.DISABLED,
@@ -2487,19 +3078,214 @@ class TunerApp:
             style="Subtitle.TLabel",
         ).pack(side=tk.RIGHT)
 
-        self.result_scroll = result_scroll
-        self.log_scroll = log_scroll
-        self.cmd_scroll_y = cmd_scroll_y
-        self.ini_scroll_y = ini_scroll_y
+        # ---- 界面 3：模型推理 ----
+        outer = infer_tab
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2, weight=1)
 
-        # 收集可编辑控件
+        infer_ctrl_lf = ttk.LabelFrame(outer, text="推理服务控制", padding=(8, 5))
+        infer_ctrl_lf.pack(fill=tk.X, pady=(0, 6))
+        infer_ctrl_lf.columnconfigure(8, weight=1)
+
+        infer_params = ttk.Frame(infer_ctrl_lf)
+        infer_params.grid(row=0, column=0, columnspan=9, sticky=tk.EW, pady=(0, 4))
+        ttk.Label(infer_params, text="端口").pack(side=tk.LEFT)
+        self.infer_port_entry = ttk.Entry(infer_params, textvariable=self.infer_port_var, width=7)
+        self.infer_port_entry.pack(side=tk.LEFT, padx=(3, 10))
+        ttk.Label(infer_params, text="温度").pack(side=tk.LEFT)
+        ttk.Entry(infer_params, textvariable=self.temp_var, width=5).pack(side=tk.LEFT, padx=(3, 8))
+        ttk.Label(infer_params, text="top_p").pack(side=tk.LEFT)
+        ttk.Entry(infer_params, textvariable=self.top_p_var, width=5).pack(side=tk.LEFT, padx=(3, 8))
+        ttk.Label(infer_params, text="max tokens").pack(side=tk.LEFT)
+        ttk.Entry(infer_params, textvariable=self.max_tokens_var, width=7).pack(side=tk.LEFT, padx=(3, 10))
+        ttk.Checkbutton(infer_params, text="流式", variable=self.stream_var).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Checkbutton(infer_params, text="对话模式", variable=self.chat_mode_var).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Checkbutton(infer_params, text="WebUI", variable=self.webui_var).pack(side=tk.LEFT)
+
+        infer_actions = ttk.Frame(infer_ctrl_lf)
+        infer_actions.grid(row=1, column=0, columnspan=9, sticky=tk.EW, pady=(2, 0))
+        self.local_infer_btn = ttk.Button(
+            infer_actions, text="本地推理（不附加 RPC）", command=self._start_local_inference
+        )
+        self.local_infer_btn.pack(side=tk.LEFT)
+        self.start_infer_btn = ttk.Button(
+            infer_actions, text="聚合推理（RPC）", command=self._start_aggregate_inference
+        )
+        self.start_infer_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self.stop_infer_btn = ttk.Button(
+            infer_actions, text="停止推理服务", command=self._stop_inference
+        )
+        self.stop_infer_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self.open_webui_btn = ttk.Button(
+            infer_actions, text="打开 WebUI", command=self._open_webui
+        )
+        self.open_webui_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self.load_ini_btn = ttk.Button(
+            infer_actions, text="加载预设 INI…", command=self._load_ini_config
+        )
+        self.load_ini_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self.copy_agg_btn = ttk.Button(
+            infer_actions, text="复制聚合命令", command=self._copy_aggregate
+        )
+        self.copy_agg_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self.copy_local_btn = ttk.Button(
+            infer_actions, text="复制本地命令", command=self._copy_local_command
+        )
+        self.copy_local_btn.pack(side=tk.LEFT, padx=(6, 0))
+
+        agg_ids_bar = ttk.Frame(infer_ctrl_lf)
+        agg_ids_bar.grid(row=2, column=0, columnspan=9, sticky=tk.EW, pady=(5, 0))
+        ttk.Label(agg_ids_bar, text="聚合节点 ID").pack(side=tk.LEFT)
+        self.aggregate_ids_entry = ttk.Entry(
+            agg_ids_bar, textvariable=self.aggregate_ids_var, width=32
+        )
+        self.aggregate_ids_entry.pack(side=tk.LEFT, padx=(5, 0))
+        self.aggregate_ids_entry.bind("<Return>", lambda _e: self._apply_aggregate_ids())
+        self.apply_agg_ids_btn = ttk.Button(
+            agg_ids_bar, text="应用 ID", command=self._apply_aggregate_ids
+        )
+        self.apply_agg_ids_btn.pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Label(
+            agg_ids_bar,
+            text="多个 ID 用逗号分隔；仅聚合这些节点（离线自动剔除）",
+            style="Subtitle.TLabel",
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        rpc_link_bar = ttk.Frame(infer_ctrl_lf)
+        rpc_link_bar.grid(row=3, column=0, columnspan=9, sticky=tk.EW, pady=(5, 0))
+        ttk.Label(rpc_link_bar, textvariable=self.infer_rpc_link_var, style="Info.TLabel").pack(
+            side=tk.LEFT
+        )
+        ttk.Label(rpc_link_bar, textvariable=self.infer_status_var, style="Info.TLabel").pack(
+            side=tk.RIGHT, padx=(10, 0)
+        )
+        self.goto_rpc_btn = ttk.Button(
+            rpc_link_bar, text="前往 RPC 节点配置…", command=self._goto_rpc_tab
+        )
+        self.goto_rpc_btn.pack(side=tk.RIGHT)
+
+        agg_lf = ttk.LabelFrame(outer, text="启动命令（聚合 / 本地）", padding=(6, 5))
+        agg_lf.pack(fill=tk.X, pady=(0, 6))
+        agg_lf.columnconfigure(0, weight=1)
+        agg_lf.rowconfigure(0, weight=1)
+        self.agg_notebook = ttk.Notebook(agg_lf)
+        self.agg_notebook.grid(row=0, column=0, sticky=tk.NSEW)
+        agg_tab = ttk.Frame(self.agg_notebook)
+        local_tab = ttk.Frame(self.agg_notebook)
+        self.agg_notebook.add(agg_tab, text="聚合启动命令（--rpc）")
+        self.agg_notebook.add(local_tab, text="本地启动命令（无 --rpc）")
+        for tab in (agg_tab, local_tab):
+            tab.columnconfigure(0, weight=1)
+            tab.rowconfigure(0, weight=1)
+        self.agg_text = tk.Text(
+            agg_tab,
+            width=20,
+            height=3,
+            wrap=tk.CHAR,
+            font=("Consolas", 9),
+            state=tk.DISABLED,
+            relief=tk.SOLID,
+            borderwidth=1,
+        )
+        self.agg_text.grid(row=0, column=0, sticky=tk.NSEW)
+        agg_scroll_y = ttk.Scrollbar(agg_tab, orient=tk.VERTICAL, command=self.agg_text.yview)
+        self.agg_text.configure(yscrollcommand=agg_scroll_y.set)
+        agg_scroll_y.grid(row=0, column=1, sticky=tk.NS)
+        self.local_cmd_text = tk.Text(
+            local_tab,
+            width=20,
+            height=3,
+            wrap=tk.CHAR,
+            font=("Consolas", 9),
+            state=tk.DISABLED,
+            relief=tk.SOLID,
+            borderwidth=1,
+        )
+        self.local_cmd_text.grid(row=0, column=0, sticky=tk.NSEW)
+        local_scroll_y = ttk.Scrollbar(local_tab, orient=tk.VERTICAL, command=self.local_cmd_text.yview)
+        self.local_cmd_text.configure(yscrollcommand=local_scroll_y.set)
+        local_scroll_y.grid(row=0, column=1, sticky=tk.NS)
+
+        infer_bottom = ttk.Frame(outer)
+        infer_bottom.pack(fill=tk.BOTH, expand=True)
+        infer_bottom.columnconfigure(0, weight=1)
+        infer_bottom.columnconfigure(1, weight=1)
+        infer_bottom.rowconfigure(0, weight=1)
+
+        infer_log_lf = ttk.LabelFrame(infer_bottom, text="推理服务日志", padding=(6, 5))
+        infer_log_lf.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 4))
+        infer_log_lf.columnconfigure(0, weight=1)
+        infer_log_lf.rowconfigure(0, weight=1)
+        self.infer_log_text = tk.Text(
+            infer_log_lf,
+            width=20,
+            height=9,
+            wrap=tk.WORD,
+            font=("Consolas", 9),
+            state=tk.DISABLED,
+            relief=tk.SOLID,
+            borderwidth=1,
+        )
+        self.infer_log_text.grid(row=0, column=0, sticky=tk.NSEW)
+        infer_log_scroll = ttk.Scrollbar(
+            infer_log_lf, orient=tk.VERTICAL, command=self.infer_log_text.yview
+        )
+        self.infer_log_text.configure(yscrollcommand=infer_log_scroll.set)
+        infer_log_scroll.grid(row=0, column=1, sticky=tk.NS)
+
+        chat_lf = ttk.LabelFrame(infer_bottom, text="模型推理", padding=(6, 5))
+        chat_lf.grid(row=0, column=1, sticky=tk.NSEW, padx=(4, 0))
+        chat_lf.columnconfigure(0, weight=1)
+        chat_lf.rowconfigure(0, weight=1)
+        chat_lf.rowconfigure(1, weight=1)
+
+        self.chat_display = tk.Text(
+            chat_lf,
+            width=20,
+            height=8,
+            wrap=tk.WORD,
+            font=("Microsoft YaHei UI", 9),
+            state=tk.DISABLED,
+            relief=tk.SOLID,
+            borderwidth=1,
+        )
+        self.chat_display.grid(row=0, column=0, sticky=tk.NSEW)
+        chat_scroll = ttk.Scrollbar(chat_lf, orient=tk.VERTICAL, command=self.chat_display.yview)
+        self.chat_display.configure(yscrollcommand=chat_scroll.set)
+        chat_scroll.grid(row=0, column=1, sticky=tk.NS)
+
+        chat_bottom = ttk.Frame(chat_lf)
+        chat_bottom.grid(row=1, column=0, sticky=tk.NSEW, pady=(5, 0))
+        chat_bottom.columnconfigure(0, weight=1)
+        chat_bottom.rowconfigure(0, weight=1)
+        self.chat_input = tk.Text(
+            chat_bottom,
+            height=3,
+            wrap=tk.WORD,
+            font=("Microsoft YaHei UI", 9),
+            relief=tk.SOLID,
+            borderwidth=1,
+        )
+        self.chat_input.grid(row=0, column=0, sticky=tk.NSEW)
+        self.chat_input.bind("<Control-Return>", lambda _e: self._send_chat())
+        self.chat_send_btn = ttk.Button(chat_bottom, text="发送", command=self._send_chat)
+        self.chat_send_btn.grid(row=0, column=1, sticky=tk.N, padx=(6, 0))
+        self.chat_stop_btn = ttk.Button(
+            chat_bottom, text="停止生成", command=self._stop_generation
+        )
+        self.chat_stop_btn.grid(row=1, column=1, sticky=tk.N, padx=(6, 2))
+        ttk.Button(chat_bottom, text="清空对话", command=self._clear_chat).grid(
+            row=2, column=1, sticky=tk.N, padx=(6, 0)
+        )
+
+        # 按界面拆分可编辑控件，避免调优时锁死 RPC / 推理界面
         self._path_widgets = [
             (self.model_entry, "normal"),
             (self.server_entry, "normal"),
             (self.model_browse_btn, "normal"),
             (self.server_browse_btn, "normal"),
         ]
-        self._all_editable = self._path_widgets + [
+        self._tune_editable = [
             (self.ctx_combo, "normal"),
             (self.kv_combo, "readonly"),
             (self.target_combo, "readonly"),
@@ -2511,6 +3297,23 @@ class TunerApp:
             (self.startup_entry, "normal"),
             (self.request_entry, "normal"),
             (self.section_entry, "normal"),
+        ]
+        self._rpc_server_editable = [
+            (self.rpc_server_entry, "normal"),
+            (self.rpc_server_browse_btn, "normal"),
+            (self.rpc_bind_entry, "normal"),
+            (self.rpc_listen_port_entry, "normal"),
+            (self.rpc_cache_check, "normal"),
+            (self.rpc_threads_entry, "normal"),
+            (self.rpc_extra_entry, "normal"),
+        ]
+        self._rpc_discover_editable = [
+            (self.rpc_subnet_entry, "normal"),
+            (self.rpc_port_entry, "normal"),
+            (self.rpc_hosts_entry, "normal"),
+        ]
+        self._infer_editable = [
+            (self.infer_port_entry, "normal"),
         ]
 
     def _resize_wrap(self, event: Any) -> None:
@@ -2535,37 +3338,112 @@ class TunerApp:
 
     def _update_widget_states(self) -> None:
         if self._running:
-            self._apply_widget_states(self._all_editable, False)
+            self._apply_widget_states(self._path_widgets, False)
+            self._apply_widget_states(self._tune_editable, False)
             self.detect_btn.configure(state="disabled")
             self.start_btn.configure(state="disabled")
             self.stop_btn.configure(state="normal" if not self._stopping else "disabled")
             self.write_btn.configure(state="disabled")
             self.copy_cmd_btn.configure(state="disabled")
             self.copy_ini_btn.configure(state="disabled")
+            self._update_rpc_infer_states()
             return
 
         if self._detecting:
-            self._apply_widget_states(self._all_editable, True)
             self._apply_widget_states(self._path_widgets, False)
+            self._apply_widget_states(self._tune_editable, True)
             self.detect_btn.configure(state="disabled")
             self.start_btn.configure(state="disabled")
             self.stop_btn.configure(state="disabled")
             self._update_output_buttons()
+            self._update_rpc_infer_states()
             return
 
-        self._apply_widget_states(self._all_editable, True)
+        self._apply_widget_states(self._path_widgets, True)
+        self._apply_widget_states(self._tune_editable, True)
         self.detect_btn.configure(state="normal")
         can_start = self.model_info is not None and self.hardware is not None
         self.start_btn.configure(state="normal" if can_start else "disabled")
         self.stop_btn.configure(state="disabled")
         self._update_output_buttons()
+        self._update_rpc_infer_states()
+
+    def _update_rpc_infer_states(self) -> None:
+        def set_state(widget: Any, enabled: bool) -> None:
+            try:
+                widget.configure(state="normal" if enabled else "disabled")
+            except Exception:
+                pass
+
+        rpc_srv_alive = self._rpc_server_session is not None or self._rpc_server_starting
+        self._apply_widget_states(self._rpc_server_editable, not rpc_srv_alive)
+        set_state(self.rpc_start_btn, not rpc_srv_alive and bool(self.rpc_server_var.get().strip()))
+        set_state(self.rpc_stop_btn, rpc_srv_alive)
+
+        discover_ok = not self._detecting and not self._rpc_discovering
+        self._apply_widget_states(self._rpc_discover_editable, discover_ok)
+        set_state(self.rpc_discover_btn, discover_ok)
+        set_state(self.rpc_add_btn, discover_ok)
+        set_state(self.rpc_health_btn, bool(self._rpc_nodes) and not self._rpc_discovering)
+
+        busy = self._running or self._detecting
+        infer_alive = self._infer_session is not None or self._infer_starting
+        can_start = bool(self.model_var.get().strip() and self.server_var.get().strip())
+        eps = self._selected_rpc_endpoints()
+        agg_nodes = self._aggregate_nodes()
+        online_agg = [n for n in agg_nodes if n.online]
+        offline_agg = [n for n in agg_nodes if not n.online]
+        ready = not busy and not infer_alive and can_start
+        if eps:
+            details = "、".join(
+                f"{n.node_id}@{n.endpoint}" + (f"(v{n.version})" if n.version else "")
+                for n in online_agg[:3]
+            )
+            more = f" 等 {len(online_agg)} 个" if len(online_agg) > 3 else ""
+            offline_note = (
+                f"；离线 {len(offline_agg)} 个已自动剔除" if offline_agg else ""
+            )
+            self.infer_rpc_link_var.set(f"聚合推理节点 ID：{details}{more}{offline_note}")
+        elif offline_agg:
+            names = ",".join(n.node_id for n in offline_agg)
+            self.infer_rpc_link_var.set(
+                f"聚合推理节点 ID：{names} 均离线（等待恢复，或可点「本地推理」）"
+            )
+        elif self._aggregate_ids:
+            ids_text = ",".join(sorted(self._aggregate_ids))
+            self.infer_rpc_link_var.set(
+                f"聚合推理节点 ID：{ids_text}（未发现或不在节点列表）"
+            )
+        else:
+            self.infer_rpc_link_var.set(
+                "聚合推理节点 ID：未配置（可点「本地推理」或前往 RPC 界面勾选节点）"
+            )
+        set_state(self.local_infer_btn, ready)
+        set_state(self.start_infer_btn, ready and bool(eps))
+        set_state(self.rpc_to_infer_btn, ready and bool(eps))
+        set_state(self.stop_infer_btn, infer_alive)
+        set_state(self.load_ini_btn, not busy and not infer_alive)
+        set_state(
+            self.open_webui_btn,
+            infer_alive and self._infer_session is not None and not self._infer_starting,
+        )
+        set_state(self.infer_port_entry, not infer_alive)
+        set_state(self.chat_input, infer_alive and not self._infer_generating)
+        set_state(self.chat_send_btn, infer_alive and not self._infer_generating)
+        set_state(self.chat_stop_btn, self._infer_generating)
 
     def _update_output_buttons(self) -> None:
         has_cfg = self._cfg is not None
         state = "normal" if has_cfg else "disabled"
+        agg_state = "normal" if (self._cfg is not None or self._aggregate_cmd) else "disabled"
         for widget in (self.write_btn, self.copy_cmd_btn, self.copy_ini_btn):
             try:
                 widget.configure(state=state)
+            except Exception:
+                pass
+        for widget in (self.copy_agg_btn, self.copy_local_btn):
+            try:
+                widget.configure(state=agg_state)
             except Exception:
                 pass
 
@@ -2573,6 +3451,17 @@ class TunerApp:
         self.model_var.trace_add("write", self._on_path_changed)
         self.server_var.trace_add("write", self._on_path_changed)
         self.section_var.trace_add("write", self._on_section_changed)
+        for var in (
+            self.rpc_server_var,
+            self.rpc_bind_var,
+            self.rpc_listen_port_var,
+            self.rpc_cache_var,
+            self.rpc_threads_var,
+            self.rpc_extra_var,
+        ):
+            var.trace_add(
+                "write", lambda *_a: (self._update_rpc_cmd(), self._update_rpc_infer_states())
+            )
 
     def _on_section_changed(self, *_args: Any) -> None:
         if self._cfg is None or self.model_info is None or self._running:
@@ -2592,10 +3481,14 @@ class TunerApp:
         current = (self.model_var.get().strip(), self.server_var.get().strip())
         if self._detected_paths is not None and current != self._detected_paths:
             self._invalidate_detection()
+        self._update_aggregate_command()
+        self._update_rpc_infer_states()
 
     def _invalidate_detection(self) -> None:
         if self._running or self._detecting:
             return
+        if self._infer_session is not None:
+            self._stop_inference()
         self.model_info = None
         self.hardware = None
         self._detected_paths = None
@@ -2635,7 +3528,9 @@ class TunerApp:
         self._cfg = None
         self._cmd_text = ""
         self._ini_text = ""
-        for widget in (self.cmd_text, self.ini_text):
+        self._aggregate_cmd = ""
+        self._local_cmd_text = ""
+        for widget in (self.cmd_text, self.ini_text, self.agg_text, self.local_cmd_text):
             try:
                 widget.configure(state=tk.NORMAL)
                 widget.delete("1.0", tk.END)
@@ -2643,6 +3538,57 @@ class TunerApp:
             except Exception:
                 pass
         self._update_output_buttons()
+
+    def _append_infer_log(self, text: str) -> None:
+        if not text:
+            return
+        try:
+            self.infer_log_text.configure(state=tk.NORMAL)
+            self.infer_log_text.insert(tk.END, text + "\n")
+            self.infer_log_text.see(tk.END)
+            self.infer_log_text.configure(state=tk.DISABLED)
+        except Exception:
+            pass
+
+    def _append_rpc_log(self, text: str) -> None:
+        if not text:
+            return
+        try:
+            self.rpc_log_text.configure(state=tk.NORMAL)
+            self.rpc_log_text.insert(tk.END, text + "\n")
+            self.rpc_log_text.see(tk.END)
+            self.rpc_log_text.configure(state=tk.DISABLED)
+        except Exception:
+            pass
+
+    def _update_rpc_cmd(self) -> None:
+        try:
+            threads = int(self.rpc_threads_var.get().strip() or "0")
+        except ValueError:
+            threads = 0
+        try:
+            port = int(self.rpc_listen_port_var.get().strip() or DEFAULT_RPC_PORT)
+        except ValueError:
+            port = DEFAULT_RPC_PORT
+        extra = [p for p in re.split(r"[\s,;]+", self.rpc_extra_var.get().strip()) if p]
+        cfg = RpcServerConfig(
+            server_path=self.rpc_server_var.get().strip() or "ggml-rpc-server.exe",
+            host=self.rpc_bind_var.get().strip() or "0.0.0.0",
+            port=port,
+            cache=bool(self.rpc_cache_var.get()),
+            threads=max(0, threads),
+            extra_args=extra,
+        )
+        self._set_text_widget(self.rpc_cmd_text, cfg.command_line)
+
+    def _append_chat(self, text: str, tag: str = "") -> None:
+        try:
+            self.chat_display.configure(state=tk.NORMAL)
+            self.chat_display.insert(tk.END, text)
+            self.chat_display.see(tk.END)
+            self.chat_display.configure(state=tk.DISABLED)
+        except Exception:
+            pass
 
     def _set_text_widget(self, widget: tk.Text, text: str) -> None:
         widget.configure(state=tk.NORMAL)
@@ -2809,6 +3755,7 @@ class TunerApp:
             )
         except Exception:
             pass
+        self._update_aggregate_command()
         self._update_widget_states()
 
     def _on_detect_err(self, seq: int, message: str, tb: str) -> None:
@@ -2971,7 +3918,7 @@ class TunerApp:
         self._ini_text = build_ini_section(section, cfg, self.model_info)
         self._set_text_widget(self.cmd_text, self._cmd_text)
         self._set_text_widget(self.ini_text, self._ini_text)
-        self._update_output_buttons()
+        self._update_aggregate_command()
 
     def _on_tune_cancel(self) -> None:
         self._running = False
@@ -2995,6 +3942,1165 @@ class TunerApp:
         self._update_widget_states()
         messagebox.showerror("调优失败", message, parent=self.root)
 
+    # ---- RPC 节点发现与聚合 ---------------------------------------------
+
+    # ---- 节点 ID 与配置持久化 ---------------------------------------------
+
+    def _load_rpc_node_config(self) -> None:
+        self._rpc_node_ids = {}
+        self._aggregate_ids = set()
+        try:
+            path = Path(RPC_CONFIG_FILE)
+            if not path.is_file():
+                return
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            ids = data.get("ids")
+            if isinstance(ids, dict):
+                for endpoint, node_id in ids.items():
+                    if isinstance(endpoint, str) and isinstance(node_id, str):
+                        endpoint = endpoint.strip()
+                        node_id = node_id.strip()
+                        if endpoint and node_id:
+                            self._rpc_node_ids[endpoint] = node_id
+            agg = data.get("aggregate_ids")
+            if isinstance(agg, list):
+                self._aggregate_ids = {
+                    str(item).strip() for item in agg if str(item).strip()
+                }
+        except Exception:
+            self._rpc_node_ids = {}
+            self._aggregate_ids = set()
+
+    def _save_rpc_node_config(self) -> None:
+        try:
+            payload = {
+                "ids": dict(sorted(self._rpc_node_ids.items())),
+                "aggregate_ids": sorted(self._aggregate_ids),
+            }
+            Path(RPC_CONFIG_FILE).write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception as exc:
+            self._append_rpc_log("保存节点 ID 配置失败: " + str(exc))
+
+    def _sync_aggregate_ids_var(self) -> None:
+        ordered = [n.node_id for n in self._rpc_nodes if n.node_id in self._aggregate_ids]
+        extras = sorted(self._aggregate_ids - set(ordered))
+        self.aggregate_ids_var.set(", ".join(ordered + extras))
+
+    def _ensure_node_id(self, endpoint: str) -> str:
+        existing = self._rpc_node_ids.get(endpoint)
+        if existing:
+            return existing
+        used = set(self._rpc_node_ids.values()) | {
+            n.node_id for n in self._rpc_nodes if n.node_id
+        }
+        index = 1
+        while f"rpc-{index}" in used:
+            index += 1
+        node_id = f"rpc-{index}"
+        self._rpc_node_ids[endpoint] = node_id
+        return node_id
+
+    def _aggregate_nodes(self) -> List[RpcNode]:
+        return [n for n in self._rpc_nodes if n.node_id in self._aggregate_ids]
+
+    def _online_aggregate_nodes(self) -> List[RpcNode]:
+        return [n for n in self._aggregate_nodes() if n.online]
+
+    def _selected_rpc_endpoints(self) -> str:
+        """聚合推理严格按已选节点 ID 取在线节点端点。"""
+        nodes = self._online_aggregate_nodes()[:RPC_MAX_SERVERS]
+        return ",".join(n.endpoint for n in nodes)
+
+    def _rpc_summary_text(self) -> str:
+        eps = self._selected_rpc_endpoints()
+        agg_nodes = self._aggregate_nodes()
+        online_agg = [n for n in agg_nodes if n.online]
+        offline_agg = [n for n in agg_nodes if not n.online]
+        total = len(self._rpc_nodes)
+        if not total:
+            if self._aggregate_ids:
+                return (
+                    f"已配置聚合节点 ID：{', '.join(sorted(self._aggregate_ids))}"
+                    "（未发现节点）"
+                )
+            return "未发现 RPC 节点"
+        if not agg_nodes and not self._aggregate_ids:
+            return f"已发现 {total} 个 RPC 节点，未配置聚合节点 ID（勾选「聚合」列或输入 ID）"
+        if self._aggregate_ids and not agg_nodes:
+            return (
+                f"聚合节点 ID：{', '.join(sorted(self._aggregate_ids))} 未匹配到节点"
+                f"（当前 {total} 个节点）"
+            )
+        summary = f"聚合节点 {len(agg_nodes)}/{total} 个，在线 {len(online_agg)}"
+        if offline_agg:
+            summary += f"（离线 {len(offline_agg)} 个已自动剔除）"
+        if eps:
+            summary += f"：{eps}"
+        elif agg_nodes:
+            summary += "（所选节点均离线）"
+        return summary
+
+    def _rpc_node_values(self, node: RpcNode) -> Tuple[Any, ...]:
+        if node.online:
+            latency = "超时" if node.failures > 0 else f"{node.latency_ms:.0f}"
+        else:
+            latency = "—"
+        return (
+            "✓" if node.node_id in self._aggregate_ids else " ",
+            node.node_id or "?",
+            node.endpoint,
+            "在线" if node.online else "离线",
+            node.version or "?",
+            "on" if node.cache else "off",
+            latency,
+            node.source,
+        )
+
+    def _render_rpc_nodes(self) -> None:
+        selected = tuple(self.rpc_tree.selection())
+        for iid in self.rpc_tree.get_children():
+            self.rpc_tree.delete(iid)
+        for node in self._rpc_nodes:
+            self.rpc_tree.insert(
+                "",
+                tk.END,
+                iid=node.endpoint,
+                values=self._rpc_node_values(node),
+                tags=() if node.online else ("offline",),
+            )
+        for iid in selected:
+            if self.rpc_tree.exists(iid):
+                self.rpc_tree.selection_add(iid)
+        self._sync_aggregate_ids_var()
+        self.rpc_summary_var.set(self._rpc_summary_text())
+        self._update_aggregate_command()
+        self._update_rpc_infer_states()
+        self._sync_aggregate_inference()
+
+    def _refresh_rpc_node_rows(self) -> None:
+        for node in self._rpc_nodes:
+            if self.rpc_tree.exists(node.endpoint):
+                self.rpc_tree.item(
+                    node.endpoint,
+                    values=self._rpc_node_values(node),
+                    tags=() if node.online else ("offline",),
+                )
+
+    def _apply_aggregate_ids(self) -> None:
+        raw = self.aggregate_ids_var.get().strip()
+        tokens = [t for t in re.split(r"[,;\s]+", raw) if t]
+        invalid = [
+            t for t in tokens if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", t)
+        ]
+        if invalid:
+            messagebox.showwarning(
+                "节点 ID 无效",
+                "节点 ID 仅支持字母、数字、._-，长度 1-32：\n" + ", ".join(invalid),
+                parent=self.root,
+            )
+            self._sync_aggregate_ids_var()
+            return
+        known = set(self._rpc_node_ids.values()) | {
+            n.node_id for n in self._rpc_nodes if n.node_id
+        }
+        unknown = [t for t in tokens if t not in known]
+        if unknown:
+            available = sorted(known)
+            messagebox.showwarning(
+                "未知节点 ID",
+                "以下节点 ID 不存在：\n"
+                + ", ".join(unknown)
+                + "\n\n可用 ID："
+                + (", ".join(available) if available else "（暂无，请先发现节点）"),
+                parent=self.root,
+            )
+            self._sync_aggregate_ids_var()
+            return
+        unique = list(dict.fromkeys(tokens))
+        self._aggregate_ids = set(unique)
+        self._save_rpc_node_config()
+        self._render_rpc_nodes()
+        self._append_rpc_log(
+            "聚合节点 ID 已更新为: " + (", ".join(unique) if unique else "（空）")
+        )
+
+    def _rename_rpc_node_id(self) -> None:
+        selected = self.rpc_tree.selection()
+        if len(selected) != 1:
+            messagebox.showwarning(
+                "请选择节点", "请在节点列表中选择一个节点后再修改 ID。", parent=self.root
+            )
+            return
+        endpoint = selected[0]
+        node = next((n for n in self._rpc_nodes if n.endpoint == endpoint), None)
+        if node is None:
+            return
+        value = simpledialog.askstring(
+            "修改节点 ID",
+            f"为 {endpoint} 设置新的节点 ID（字母/数字/._-，1-32 位）：",
+            initialvalue=node.node_id,
+            parent=self.root,
+        )
+        if value is None:
+            return
+        new_id = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", new_id):
+            messagebox.showwarning(
+                "节点 ID 无效",
+                "节点 ID 仅支持字母、数字、._-，长度 1-32。",
+                parent=self.root,
+            )
+            return
+        if new_id == node.node_id:
+            return
+        for other_endpoint, other_id in self._rpc_node_ids.items():
+            if other_id == new_id and other_endpoint != endpoint:
+                messagebox.showwarning(
+                    "ID 冲突",
+                    f"节点 ID「{new_id}」已被 {other_endpoint} 使用。",
+                    parent=self.root,
+                )
+                return
+        old_id = node.node_id
+        self._rpc_node_ids[endpoint] = new_id
+        node.node_id = new_id
+        if old_id in self._aggregate_ids:
+            self._aggregate_ids.discard(old_id)
+            self._aggregate_ids.add(new_id)
+        self._save_rpc_node_config()
+        self._render_rpc_nodes()
+        self._append_rpc_log(f"节点 ID 已修改: {old_id} → {new_id}（{endpoint}）")
+        if (
+            self._infer_session is not None
+            and self._infer_use_rpc
+            and not self._infer_starting
+        ):
+            self._infer_rpc_ids = ",".join(
+                n.node_id for n in self._online_aggregate_nodes()
+            )
+            self.infer_status_var.set(
+                f"聚合推理就绪 {self._infer_session.base_url} | "
+                f"RPC {len(parse_endpoints(self._infer_rpc_endpoints))} 节点"
+                f"（ID: {self._infer_rpc_ids}）"
+            )
+
+    # ---- RPC 节点状态监测 -------------------------------------------------
+
+    def _refresh_rpc_health(self) -> None:
+        if not self._rpc_nodes:
+            self._append_rpc_log("当前没有可检测的 RPC 节点。")
+            return
+        self.rpc_summary_var.set("正在检测 RPC 节点状态…")
+        self._rpc_monitor_wake.set()
+
+    def _rpc_monitor_loop(self) -> None:
+        while not self._rpc_monitor_stop.is_set():
+            woken = self._rpc_monitor_wake.wait(timeout=RPC_HEALTH_INTERVAL)
+            self._rpc_monitor_wake.clear()
+            if self._rpc_monitor_stop.is_set():
+                break
+            if woken and self._rpc_health_checking:
+                continue
+            if self._rpc_health_checking or self._rpc_discovering:
+                continue
+            nodes = list(self._rpc_nodes)
+            if not nodes:
+                continue
+            self._rpc_health_checking = True
+            try:
+                results = self._probe_node_health(nodes)
+            except Exception:
+                results = []
+            finally:
+                self._rpc_health_checking = False
+            if results and not self._rpc_monitor_stop.is_set():
+                self._queue.put(("rpc_health_ok", results))
+
+    @staticmethod
+    def _probe_node_health(
+        nodes: Sequence[RpcNode],
+    ) -> List[Tuple[str, Optional[RpcNode]]]:
+        snapshot = [(n.endpoint, n.host, n.port, n.source) for n in nodes[:16]]
+        results: List[Tuple[str, Optional[RpcNode]]] = []
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(snapshot)))) as pool:
+            futures = {
+                pool.submit(
+                    probe_rpc_node, host, port, RPC_HEALTH_TIMEOUT, source
+                ): endpoint
+                for endpoint, host, port, source in snapshot
+            }
+            for fut in as_completed(futures):
+                endpoint = futures[fut]
+                try:
+                    results.append((endpoint, fut.result()))
+                except Exception:
+                    results.append((endpoint, None))
+        return results
+
+    def _apply_rpc_health_results(
+        self, results: Sequence[Tuple[str, Optional[RpcNode]]]
+    ) -> None:
+        if self._closing or self._rpc_discovering:
+            return
+        by_endpoint = {n.endpoint: n for n in self._rpc_nodes}
+        now = time.monotonic()
+        state_changed = False
+        transitions: List[str] = []
+        for endpoint, fresh in results:
+            node = by_endpoint.get(endpoint)
+            if node is None:
+                continue
+            node.last_check = now
+            if fresh is not None:
+                was_online = node.online
+                node.online = True
+                node.failures = 0
+                if fresh.version:
+                    node.version = fresh.version
+                node.cache = fresh.cache
+                node.latency_ms = fresh.latency_ms
+                if not was_online:
+                    transitions.append(
+                        f"RPC 节点恢复在线: {node.node_id or '?'}({node.endpoint})"
+                    )
+                    state_changed = True
+            else:
+                node.failures += 1
+                if node.online and node.failures >= RPC_OFFLINE_THRESHOLD:
+                    node.online = False
+                    transitions.append(
+                        f"RPC 节点离线: {node.node_id or '?'}({node.endpoint})"
+                        f"（连续 {node.failures} 次探测失败）"
+                    )
+                    state_changed = True
+        for line in transitions:
+            self._append_rpc_log(line)
+            self._append_infer_log(line)
+        self._refresh_rpc_node_rows()
+        self.rpc_summary_var.set(self._rpc_summary_text())
+        self._update_aggregate_command()
+        self._update_rpc_infer_states()
+        if state_changed:
+            self._sync_aggregate_inference()
+
+    def _merge_rpc_nodes(self, nodes: Sequence[RpcNode]) -> None:
+        existing = {n.endpoint: n for n in self._rpc_nodes}
+        for node in nodes:
+            old = existing.get(node.endpoint)
+            if old is not None:
+                node.enabled = old.enabled
+            node.node_id = self._ensure_node_id(node.endpoint)
+            existing[node.endpoint] = node
+        self._rpc_nodes = sorted(existing.values(), key=lambda n: (n.host, n.port))
+        self._save_rpc_node_config()
+        self._render_rpc_nodes()
+
+    def _on_rpc_tree_click(self, event: Any) -> None:
+        if self.rpc_tree.identify_region(event.x, event.y) != "cell":
+            return
+        if self.rpc_tree.identify_column(event.x) != "#1":
+            return
+        iid = self.rpc_tree.identify_row(event.y)
+        if not iid:
+            return
+        for node in self._rpc_nodes:
+            if node.endpoint == iid:
+                if node.node_id in self._aggregate_ids:
+                    self._aggregate_ids.discard(node.node_id)
+                    action = "移出聚合"
+                else:
+                    self._aggregate_ids.add(node.node_id)
+                    action = "加入聚合"
+                self._append_rpc_log(
+                    f"{action}: {node.node_id}({node.endpoint})"
+                )
+                break
+        self._save_rpc_node_config()
+        self._render_rpc_nodes()
+        return "break"
+
+    def _set_all_rpc_nodes(self, enabled: bool) -> None:
+        if enabled:
+            self._aggregate_ids = {n.node_id for n in self._rpc_nodes if n.node_id}
+        else:
+            self._aggregate_ids = set()
+        self._save_rpc_node_config()
+        self._render_rpc_nodes()
+
+    def _remove_rpc_nodes(self) -> None:
+        selected = set(self.rpc_tree.selection())
+        if not selected:
+            return
+        removed_ids = {
+            n.node_id for n in self._rpc_nodes if n.endpoint in selected
+        }
+        self._rpc_nodes = [n for n in self._rpc_nodes if n.endpoint not in selected]
+        self._aggregate_ids -= removed_ids
+        self._save_rpc_node_config()
+        self._render_rpc_nodes()
+
+    def _clear_rpc_nodes(self) -> None:
+        self._rpc_nodes = []
+        self._aggregate_ids = set()
+        self._save_rpc_node_config()
+        self._render_rpc_nodes()
+
+    # ---- 本机 RPC 服务启动与停止 ---------------------------------------
+
+    def _browse_rpc_server(self) -> None:
+        if self._rpc_server_session is not None or self._rpc_server_starting:
+            return
+        current = self.rpc_server_var.get().strip()
+        initialdir = str(Path(current).parent) if current and Path(current).parent.exists() else "."
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="选择 ggml-rpc-server / rpc-server",
+            initialdir=initialdir,
+            filetypes=[("RPC 服务程序", "*.exe"), ("所有文件", "*.*")],
+        )
+        if path:
+            self.rpc_server_var.set(path)
+
+    def _rpc_server_config(self) -> RpcServerConfig:
+        try:
+            port = int(self.rpc_listen_port_var.get().strip())
+        except ValueError as exc:
+            raise ValueError("RPC 监听端口必须是整数") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError("RPC 监听端口必须在 1-65535 之间")
+        try:
+            threads = int(self.rpc_threads_var.get().strip() or "0")
+        except ValueError as exc:
+            raise ValueError("CPU 线程数必须是整数") from exc
+        extra = [p for p in re.split(r"[\s,;]+", self.rpc_extra_var.get().strip()) if p]
+        return RpcServerConfig(
+            server_path=self.rpc_server_var.get().strip(),
+            host=self.rpc_bind_var.get().strip() or "0.0.0.0",
+            port=port,
+            cache=bool(self.rpc_cache_var.get()),
+            threads=max(0, threads),
+            extra_args=extra,
+            startup_timeout=15.0,
+        )
+
+    def _start_rpc_server(self) -> None:
+        if self._rpc_server_session is not None or self._rpc_server_starting:
+            return
+        try:
+            cfg = self._rpc_server_config()
+        except ValueError as exc:
+            messagebox.showwarning("参数错误", str(exc), parent=self.root)
+            return
+        if not cfg.server_path or not Path(cfg.server_path).is_file():
+            messagebox.showwarning("缺少程序", "请选择有效的 ggml-rpc-server.exe / rpc-server.exe。", parent=self.root)
+            return
+        self._rpc_server_starting = True
+        self.rpc_server_status_var.set("正在启动本机 RPC 服务…")
+        self._append_rpc_log("启动本机 RPC 服务: " + cfg.command_line)
+        self._update_rpc_infer_states()
+        threading.Thread(
+            target=self._rpc_server_worker, args=(cfg,), name="rpc-server-start", daemon=True
+        ).start()
+
+    def _rpc_server_worker(self, cfg: RpcServerConfig) -> None:
+        session = RpcServerSession(
+            cfg,
+            log=lambda m: self._queue.put(("rpc_srv_log", m)),
+            status=lambda m: self._queue.put(("rpc_srv_status", m)),
+        )
+        try:
+            node = session.start()
+            self._rpc_server_session = session
+            self._queue.put(("rpc_srv_ok", node))
+        except Exception as exc:  # noqa: BLE001
+            try:
+                session.stop()
+            except Exception:
+                pass
+            self._queue.put(("rpc_srv_err", str(exc), traceback.format_exc()))
+
+    def _on_rpc_server_ok(self, node: RpcNode) -> None:
+        self._rpc_server_starting = False
+        self._merge_rpc_nodes([node])
+        self.rpc_server_status_var.set(f"本机 RPC 服务运行中: {node.label}")
+        self._append_rpc_log(
+            f"本机 RPC 服务已就绪: {node.label}（可在节点列表勾选「聚合」加入聚合）"
+        )
+        self._update_rpc_infer_states()
+
+    def _on_rpc_server_err(self, message: str, tb: str) -> None:
+        self._rpc_server_starting = False
+        self.rpc_server_status_var.set("本机 RPC 服务启动失败")
+        self._append_rpc_log("本机 RPC 服务启动失败: " + message)
+        if tb:
+            for line in tb.splitlines()[-6:]:
+                self._append_rpc_log("    " + line)
+        self._update_rpc_infer_states()
+        messagebox.showerror("RPC 服务启动失败", message, parent=self.root)
+
+    def _stop_rpc_server(self) -> None:
+        self._rpc_server_starting = False
+        session = self._rpc_server_session
+        self._rpc_server_session = None
+        if session is not None:
+            endpoint = f"{session.probe_host}:{session.config.port}"
+            removed_ids = {
+                n.node_id for n in self._rpc_nodes if n.endpoint == endpoint
+            }
+            self._rpc_nodes = [n for n in self._rpc_nodes if n.endpoint != endpoint]
+            self._aggregate_ids -= removed_ids
+            self._save_rpc_node_config()
+            self._render_rpc_nodes()
+            threading.Thread(target=session.stop, name="rpc-server-stop", daemon=True).start()
+        self.rpc_server_status_var.set("本机 RPC 服务未运行")
+        self._update_rpc_infer_states()
+
+    def _start_rpc_discover(self) -> None:
+        if self._rpc_discovering or self._detecting:
+            return
+        subnet_text = self.rpc_subnet_var.get().strip()
+        subnets: Optional[List[str]]
+        if self.rpc_no_scan_var.get():
+            subnets = []
+        else:
+            subnets = None if not subnet_text else [
+                s.strip() for s in re.split(r"[,;\s]+", subnet_text) if s.strip()
+            ]
+        ports: List[int] = []
+        for part in re.split(r"[,;\s]+", self.rpc_port_var.get()):
+            if part.strip().isdigit() and 1 <= int(part) <= 65535:
+                ports.append(int(part))
+        ports = ports or [DEFAULT_RPC_PORT]
+        hosts = [s.strip() for s in re.split(r"[,;\s]+", self.rpc_hosts_var.get()) if s.strip()]
+        self._rpc_discovering = True
+        self.rpc_summary_var.set("正在扫描 RPC 节点…")
+        scope = "仅手工主机/清单" if self.rpc_no_scan_var.get() else (
+            f"子网 {subnet_text}" if subnet_text else "自动本机网段"
+        )
+        self._append_rpc_log(
+            f"开始发现 RPC 节点（{scope}），端口 {','.join(str(p) for p in ports)}"
+        )
+        self._update_rpc_infer_states()
+        self._rpc_discover_thread = threading.Thread(
+            target=self._rpc_discover_worker,
+            args=(subnets, ports, hosts),
+            name="rpc-discover",
+            daemon=True,
+        )
+        self._rpc_discover_thread.start()
+
+    def _rpc_discover_worker(
+        self, subnets: Optional[List[str]], ports: List[int], hosts: List[str]
+    ) -> None:
+        try:
+            nodes = discover_rpc_nodes(
+                subnets=subnets,
+                ports=ports,
+                hosts=hosts,
+                timeout=0.45,
+                progress=lambda done, total, found: self._queue.put(
+                    ("rpc_progress", done, total, found)
+                ),
+            )
+            self._queue.put(("rpc_discover_ok", nodes))
+        except Exception as exc:  # noqa: BLE001
+            self._queue.put(("rpc_discover_err", str(exc)))
+
+    def _add_rpc_node(self) -> None:
+        if self._rpc_discovering or self._detecting:
+            return
+        text = simpledialog.askstring(
+            "添加 RPC 节点", "输入 host:port（例如 192.168.1.20:50052）：", parent=self.root
+        )
+        if not text:
+            return
+        ep = parse_endpoint(text)
+        if ep is None:
+            messagebox.showwarning("地址无效", "请输入 host[:port] 格式的节点地址。", parent=self.root)
+            return
+        node = probe_rpc_node(ep[0], ep[1], timeout=1.0, source="manual")
+        if node is None:
+            messagebox.showerror(
+                "未检测到 RPC 节点",
+                f"{ep[0]}:{ep[1]} 未响应 llama.cpp RPC HELLO 握手。\n"
+                "请确认该主机已运行 ggml-rpc-server / rpc-server 且防火墙已放通端口。",
+                parent=self.root,
+            )
+            return
+        self._merge_rpc_nodes([node])
+        self._append_rpc_log(f"已添加 RPC 节点: {node.label}")
+
+    def _fallback_config(self) -> Optional[ServerConfig]:
+        try:
+            ctx = int(self.ctx_var.get().strip())
+            kv = self.kv_var.get().strip().lower()
+        except ValueError:
+            ctx, kv = 262144, "q8_0"
+        if kv not in KV_TYPE_BYTES:
+            kv = "q8_0"
+        physical = self.hardware.physical_cores if self.hardware else max(1, os.cpu_count() or 1)
+        logical = self.hardware.logical_cores if self.hardware else max(1, os.cpu_count() or 1)
+        ngl = 99 if (self.hardware and self.hardware.gpu_usable) else 0
+        return ServerConfig(
+            ctx=ctx,
+            ngl=ngl,
+            kv_k=kv,
+            kv_v=kv,
+            batch=2048,
+            ubatch=1024,
+            threads=physical,
+            threads_batch=logical,
+            load_mode="mmap",
+            fit_off=True,
+            parallel=1,
+        )
+
+    def _update_aggregate_command(self) -> None:
+        cfg = self._cfg or self._fallback_config()
+        if cfg is None:
+            return
+        server = self.server_var.get().strip() or (self.hardware.server_path if self.hardware else "")
+        model = self.model_var.get().strip() or (self.model_info.path if self.model_info else "")
+        if not server or not model:
+            return
+        agg_cfg = ServerConfig(**{**cfg.__dict__, "rpc": self._selected_rpc_endpoints()})
+        self._aggregate_cmd = build_command(server, model, agg_cfg)
+        local_cfg = ServerConfig(**{**cfg.__dict__, "rpc": ""})
+        self._local_cmd_text = build_command(server, model, local_cfg)
+        self._set_text_widget(self.agg_text, self._aggregate_cmd)
+        self._set_text_widget(self.local_cmd_text, self._local_cmd_text)
+        self._update_output_buttons()
+
+    # ---- 模型推理 -------------------------------------------------------
+
+    def _infer_sampling(self) -> Dict[str, Any]:
+        def parse_float(name: str, text: str, default: float) -> float:
+            try:
+                return float(str(text).strip())
+            except ValueError:
+                return default
+
+        def parse_int(name: str, text: str, default: int) -> int:
+            try:
+                return max(1, int(str(text).strip()))
+            except ValueError:
+                return default
+
+        return {
+            "temperature": parse_float("温度", self.temp_var.get(), 0.7),
+            "top_p": parse_float("top_p", self.top_p_var.get(), 0.9),
+            "max_tokens": parse_int("max_tokens", self.max_tokens_var.get(), 512),
+        }
+
+    def _load_ini_config(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="加载模型预设 INI",
+            initialdir=self._last_ini_dir or None,
+            filetypes=[("INI 配置", "*.ini"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            cfg, _, _ = config_from_ini(
+                path,
+                self.section_var.get().strip(),
+                self.model_var.get().strip(),
+                self.server_var.get().strip(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("加载失败", str(exc), parent=self.root)
+            return
+        self._loaded_ini_path = path
+        self._last_ini_dir = str(Path(path).parent)
+        self._cfg = cfg
+        if self.model_info is not None:
+            section = self.section_var.get().strip() or default_section_name(self.model_info.path)
+            self.section_var.set(section)
+            self._ini_text = build_ini_section(section, cfg, self.model_info)
+            self._set_text_widget(self.ini_text, self._ini_text)
+        server = self.server_var.get().strip()
+        model = self.model_var.get().strip()
+        if server and model:
+            self._cmd_text = build_command(server, model, cfg)
+            self._set_text_widget(self.cmd_text, self._cmd_text)
+        self._update_aggregate_command()
+        self._append_log(f"已从 {path} 加载预设配置，可直接聚合启动推理。")
+
+    def _goto_rpc_tab(self) -> None:
+        try:
+            self.main_nb.select(self.rpc_tab)
+        except Exception:
+            pass
+
+    def _goto_infer_and_start(self) -> None:
+        try:
+            self.main_nb.select(self.infer_tab)
+        except Exception:
+            pass
+        self._start_aggregate_inference()
+
+    def _start_local_inference(self) -> None:
+        """只启动本地推理服务，不附加 --rpc。"""
+        self._start_inference(use_rpc=False)
+
+    def _start_aggregate_inference(self) -> None:
+        """使用已选节点 ID 中在线的节点启动聚合推理。"""
+        self._start_inference(use_rpc=True)
+
+    def _cancel_aggregate_restart_job(self) -> None:
+        job = self._aggregate_restart_job
+        self._aggregate_restart_job = None
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+
+    def _schedule_aggregate_adjustment(self, delay_ms: int = 700) -> None:
+        if self._closing or self._aggregate_restart_job is not None:
+            return
+        try:
+            self._aggregate_restart_job = self.root.after(
+                delay_ms, self._apply_aggregate_adjustment
+            )
+        except Exception:
+            self._aggregate_restart_job = None
+
+    def _sync_aggregate_inference(self) -> None:
+        """按已选节点 ID 的在线状态动态调整聚合推理服务。"""
+        if self._closing:
+            return
+        running = self._infer_session is not None
+        if not self._infer_use_rpc and (running or self._infer_starting):
+            return  # 本地推理不受 RPC 节点状态影响
+        target = self._selected_rpc_endpoints()
+        if running:
+            if target == self._infer_rpc_endpoints:
+                if self._aggregate_pending and target == self._infer_rpc_endpoints:
+                    self._aggregate_pending = False
+                return
+            if not target:
+                has_selected = bool(self._aggregate_ids)
+                self._aggregate_auto_resume = has_selected
+                self._aggregate_pending = False
+                self._cancel_aggregate_restart_job()
+                self._append_infer_log(
+                    "已选聚合节点无在线节点，停止当前聚合推理服务。"
+                )
+                self._append_chat("--- 已选聚合节点均离线或已移除，聚合推理已自动停止 ---\n")
+                self._stop_inference(auto=True, keep_status=True)
+                if has_selected:
+                    self.infer_status_var.set(
+                        "聚合推理已停止：已选 RPC 节点离线，等待恢复后自动重启"
+                    )
+                else:
+                    self.infer_status_var.set("聚合推理已停止：未配置聚合节点 ID")
+                self._update_rpc_infer_states()
+                return
+            if self._infer_generating:
+                if not self._aggregate_pending:
+                    self._aggregate_pending = True
+                    self._append_infer_log(
+                        "已选节点在线状态变化，当前生成结束后按最新在线节点重启聚合推理。"
+                    )
+                    self.infer_status_var.set(
+                        f"聚合推理：节点状态变化，待生成结束后调整（在线 {len(parse_endpoints(target))} 节点）"
+                    )
+                return
+            self._aggregate_auto_resume = True
+            if self._aggregate_restart_job is None:
+                self._append_infer_log(
+                    f"已选节点在线状态变化：聚合推理将按最新在线节点重启（{target}）。"
+                )
+                self.infer_status_var.set("聚合推理：节点状态变化，正在按最新在线节点调整…")
+                self._schedule_aggregate_adjustment()
+            return
+        if self._infer_starting:
+            return  # 启动完成后 _on_infer_start_ok 会再次同步
+        if self._aggregate_auto_resume and target:
+            self._schedule_aggregate_adjustment()
+
+    def _apply_aggregate_adjustment(self) -> None:
+        self._aggregate_restart_job = None
+        if self._closing:
+            return
+        target = self._selected_rpc_endpoints()
+        if not target:
+            if self._aggregate_auto_resume and self._aggregate_ids:
+                self.infer_status_var.set("聚合推理：等待已选 RPC 节点上线…")
+            self._update_rpc_infer_states()
+            return
+        if self._infer_generating:
+            self._aggregate_pending = True
+            return
+        if self._infer_session is None and not self._infer_starting:
+            if self._aggregate_auto_resume:
+                self._append_infer_log(f"已选 RPC 节点在线，自动启动聚合推理：{target}")
+                self._start_inference(use_rpc=True, auto=True)
+            return
+        if not self._infer_use_rpc or self._infer_starting:
+            return
+        if target == self._infer_rpc_endpoints:
+            return
+        old = self._infer_session
+        self._infer_session = None
+        self._infer_rpc_endpoints = ""
+        self._infer_rpc_ids = ""
+        self._infer_cancel_requested = True
+        self._aggregate_auto_resume = True
+        self._infer_starting = True
+        self._infer_auto = True
+        ids_text = ",".join(n.node_id for n in self._online_aggregate_nodes())
+        self.infer_status_var.set(
+            f"聚合推理：正在按最新节点重启（ID: {ids_text}，{len(parse_endpoints(target))} 节点）…"
+        )
+        self._append_chat(
+            f"--- 已选节点状态变化，按最新在线节点重启聚合推理（ID: {ids_text}）：{target} ---\n"
+        )
+        self._update_rpc_infer_states()
+        threading.Thread(
+            target=self._restart_aggregate_worker,
+            args=(old,),
+            name="infer-adjust",
+            daemon=True,
+        ).start()
+
+    def _restart_aggregate_worker(self, old: Optional[InferenceSession]) -> None:
+        try:
+            if old is not None:
+                old.stop()
+        except Exception:
+            pass
+        self._queue.put(("infer_adjust_ready",))
+
+    def _on_infer_adjust_ready(self) -> None:
+        self._infer_starting = False
+        if self._closing or not self._aggregate_auto_resume:
+            self._update_rpc_infer_states()
+            return
+        if not self._selected_rpc_endpoints():
+            self._aggregate_auto_resume = bool(self._aggregate_ids)
+            self.infer_status_var.set(
+                "聚合推理：等待已选 RPC 节点上线…"
+                if self._aggregate_auto_resume
+                else "聚合推理已停止：未配置聚合节点 ID"
+            )
+            self._update_rpc_infer_states()
+            return
+        self._start_inference(use_rpc=True, auto=True)
+
+    def _start_inference(self, use_rpc: bool = True, auto: bool = False) -> None:
+        if self._infer_session is not None or self._infer_starting:
+            return
+        server = self.server_var.get().strip()
+        model = self.model_var.get().strip()
+        if not server or not Path(server).is_file():
+            messagebox.showwarning("缺少程序", "请选择有效的 llama-server 可执行文件。", parent=self.root)
+            return
+        if not model or not Path(model).is_file():
+            messagebox.showwarning("缺少模型", "请选择有效的 GGUF 模型文件。", parent=self.root)
+            return
+        cfg = self._cfg or self._fallback_config()
+        if cfg is None:
+            return
+        eps = self._selected_rpc_endpoints() if use_rpc else ""
+        ids_text = (
+            ",".join(n.node_id for n in self._online_aggregate_nodes()) if use_rpc else ""
+        )
+        if not auto:
+            self._aggregate_auto_resume = False
+            self._aggregate_pending = False
+            self._cancel_aggregate_restart_job()
+        if use_rpc and not eps:
+            if auto:
+                self.infer_status_var.set(
+                    "聚合推理：等待已选 RPC 节点上线…"
+                    if self._aggregate_ids
+                    else "聚合推理未启动：未配置聚合节点 ID"
+                )
+                self._update_rpc_infer_states()
+                return
+            offline = [
+                n for n in self._aggregate_nodes() if not n.online
+            ]
+            if offline:
+                messagebox.showwarning(
+                    "RPC 节点离线",
+                    "已选聚合节点当前均离线：\n"
+                    + "\n".join(f"{n.node_id}  {n.endpoint}" for n in offline)
+                    + "\n\n请等待节点恢复或点击「刷新状态」；\n也可以使用「本地推理」仅启动本地服务。",
+                    parent=self.root,
+                )
+                return
+            if self._aggregate_ids:
+                available = sorted(set(self._rpc_node_ids.values()))
+                messagebox.showwarning(
+                    "聚合节点未匹配",
+                    "已配置的聚合节点 ID 未匹配到当前节点：\n"
+                    + ", ".join(sorted(self._aggregate_ids))
+                    + "\n\n请先在 RPC 页发现/添加节点，或在推理页重新填写聚合节点 ID。\n"
+                    "可用 ID：" + (", ".join(available) if available else "（暂无）"),
+                    parent=self.root,
+                )
+                return
+            if messagebox.askyesno(
+                "未配置聚合节点 ID",
+                "当前没有配置聚合节点 ID。\n"
+                "请在“RPC 服务与节点发现”页勾选节点的「聚合」列，\n"
+                "或在“模型推理”页输入“聚合节点 ID”并点击“应用 ID”。\n\n是否前往 RPC 界面？",
+                parent=self.root,
+            ):
+                self._goto_rpc_tab()
+            return
+        cfg = ServerConfig(**{**cfg.__dict__, "rpc": eps})
+        if use_rpc:
+            excluded = [
+                n for n in self._aggregate_nodes() if not n.online
+            ]
+            if excluded:
+                self._append_infer_log(
+                    "已自动剔除离线的已选节点: "
+                    + ", ".join(f"{n.node_id}({n.endpoint})" for n in excluded)
+                )
+            if auto:
+                self._append_infer_log(
+                    f"自动按已选节点 ID 启动聚合推理：{ids_text}"
+                )
+        if self._cfg is None:
+            self._append_log("未进行自动调优，将按当前界面参数直接启动推理服务。")
+        try:
+            port = int(self.infer_port_var.get().strip())
+        except ValueError:
+            port = 8080
+        self._infer_use_rpc = bool(use_rpc)
+        self._infer_rpc_endpoints = eps
+        self._infer_rpc_ids = ids_text
+        self._infer_auto = bool(auto)
+        self._infer_starting = True
+        self._infer_cancel_requested = False
+        mode = "聚合推理" if use_rpc else "本地推理"
+        self.infer_status_var.set(
+            (
+                f"正在启动{mode}服务（ID: {ids_text}，RPC: {eps}）…"
+                if use_rpc
+                else "正在启动本地推理服务（不附加 RPC）…"
+            )
+        )
+        self._append_chat(
+            f"\n--- 启动{mode}服务（"
+            + (f"节点 ID: {ids_text}，RPC: {eps}" if use_rpc else "无 RPC，仅本地")
+            + "） ---\n",
+        )
+        self._update_rpc_infer_states()
+        self._infer_thread = threading.Thread(
+            target=self._infer_start_worker,
+            args=(cfg, server, model, port),
+            name="infer-start",
+            daemon=True,
+        )
+        self._infer_thread.start()
+
+
+    def _infer_start_worker(
+        self, cfg: ServerConfig, server_path: str, model_path: str, port: int
+    ) -> None:
+        try:
+            startup = max(600.0, float(self.startup_timeout_var.get() or 600))
+            request = max(600.0, float(self.request_timeout_var.get() or 600))
+            icfg = InferenceConfig(
+                server_path=server_path,
+                model_path=model_path,
+                cfg_args=ServerConfig(**{**cfg.__dict__, "rpc": ""}).to_cli_args(),
+                rpc_endpoints=cfg.rpc,
+                host="127.0.0.1",
+                port=port,
+                webui=bool(self.webui_var.get()),
+                startup_timeout=startup,
+                request_timeout=request,
+            )
+            session = InferenceSession(
+                icfg,
+                log=lambda m: self._queue.put(("infer_log", m)),
+                status=lambda m: self._queue.put(("infer_status", m)),
+            )
+            if self._infer_cancel_requested:
+                session.stop()
+                self._queue.put(("infer_cancelled",))
+                return
+            info = session.start()
+            if self._infer_cancel_requested:
+                session.stop()
+                self._queue.put(("infer_cancelled",))
+                return
+            self._infer_session = session
+            self._queue.put(("infer_start_ok", info))
+        except InferCancelled:
+            self._queue.put(("infer_cancelled",))
+        except Exception as exc:  # noqa: BLE001
+            self._queue.put(("infer_start_err", str(exc)))
+
+    def _on_infer_start_ok(self, info: Dict[str, Any]) -> None:
+        self._infer_starting = False
+        self._infer_auto = False
+        mode = "聚合推理" if self._infer_use_rpc else "本地推理"
+        if self._infer_use_rpc:
+            id_part = f"（ID: {self._infer_rpc_ids}）" if self._infer_rpc_ids else ""
+            extra = (
+                f" | RPC {len(parse_endpoints(self._infer_rpc_endpoints))} 节点{id_part}"
+            )
+        else:
+            extra = " | 无 RPC"
+        self.infer_status_var.set(f"{mode}就绪 {info['url']}{extra}")
+        self._append_chat(f"{mode}服务已就绪：{info['url']}{extra}\n")
+        try:
+            self.main_nb.select(self.infer_tab)
+        except Exception:
+            pass
+        self._update_rpc_infer_states()
+        if self._infer_use_rpc:
+            self._sync_aggregate_inference()
+
+    def _on_infer_start_err(self, message: str) -> None:
+        auto = self._infer_auto
+        self._infer_starting = False
+        self._infer_auto = False
+        if auto:
+            self._aggregate_auto_resume = False
+            self.infer_status_var.set("聚合推理自动重启失败")
+            self._append_infer_log("聚合推理自动重启失败: " + message)
+            self._append_chat("聚合推理自动重启失败：" + message + "\n")
+            self._update_rpc_infer_states()
+            return
+        self.infer_status_var.set("推理服务启动失败")
+        self._append_infer_log("启动失败: " + message)
+        self._append_chat("推理服务启动失败：" + message + "\n")
+        self._update_rpc_infer_states()
+        messagebox.showerror("推理服务启动失败", message, parent=self.root)
+
+    def _stop_inference(self, auto: bool = False, keep_status: bool = False) -> None:
+        self._infer_cancel_requested = True
+        self._infer_starting = False
+        self._infer_auto = False
+        if not auto:
+            self._aggregate_auto_resume = False
+            self._aggregate_pending = False
+            self._cancel_aggregate_restart_job()
+        session = self._infer_session
+        self._infer_session = None
+        if session is not None:
+            threading.Thread(target=session.stop, name="infer-stop", daemon=True).start()
+        if not keep_status:
+            self._infer_rpc_endpoints = ""
+            self._infer_rpc_ids = ""
+        if not keep_status:
+            self.infer_status_var.set("推理服务已停止" if session is not None else "推理服务未启动")
+            self._append_chat("--- 推理服务已停止 ---\n")
+        self._update_rpc_infer_states()
+
+    def _open_webui(self) -> None:
+        session = self._infer_session
+        if session is None or self._infer_starting:
+            return
+        try:
+            webbrowser.open(session.base_url)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("打开失败", str(exc), parent=self.root)
+
+    def _send_chat(self) -> None:
+        session = self._infer_session
+        if session is None or self._infer_generating:
+            return
+        text = self.chat_input.get("1.0", tk.END).strip()
+        if not text:
+            return
+        self.chat_input.delete("1.0", tk.END)
+        self._append_chat(f"\n[你] {text}\n[助手] ")
+        client = session.new_client()
+        self._gen_stop_event = threading.Event()
+        client.stop_event = self._gen_stop_event
+        self._infer_generating = True
+        self._update_rpc_infer_states()
+        chat_mode = bool(self.chat_mode_var.get())
+        messages = list(self._chat_messages)
+        if chat_mode:
+            messages.append({"role": "user", "content": text})
+        threading.Thread(
+            target=self._chat_worker,
+            args=(client, text, messages, self._infer_sampling(), chat_mode),
+            name="chat",
+            daemon=True,
+        ).start()
+
+    def _chat_worker(
+        self,
+        client: Any,
+        text: str,
+        messages: List[Dict[str, str]],
+        sampling: Dict[str, Any],
+        chat_mode: bool,
+    ) -> None:
+        buf: List[str] = []
+
+        def on_token(token: str) -> None:
+            buf.append(token)
+            self._queue.put(("infer_token", token))
+
+        stream = bool(self.stream_var.get())
+        try:
+            if chat_mode:
+                result = client.chat(messages, stream=stream, on_token=on_token, **sampling)
+                self._chat_messages.append({"role": "user", "content": text})
+                self._chat_messages.append({"role": "assistant", "content": "".join(buf)})
+            else:
+                result = client.complete(text, stream=stream, on_token=on_token, **sampling)
+            self._queue.put(("infer_done", result))
+        except InferCancelled:
+            if chat_mode:
+                self._chat_messages.append({"role": "user", "content": text})
+                self._chat_messages.append({"role": "assistant", "content": "".join(buf)})
+            self._queue.put(("infer_done", {}))
+        except Exception as exc:  # noqa: BLE001
+            self._queue.put(("infer_err", str(exc)))
+
+    def _stop_generation(self) -> None:
+        if not self._infer_generating:
+            return
+        self._gen_stop_event.set()
+
+    def _clear_chat(self) -> None:
+        self._chat_messages = []
+        for widget in (self.chat_display,):
+            try:
+                widget.configure(state=tk.NORMAL)
+                widget.delete("1.0", tk.END)
+                widget.configure(state=tk.DISABLED)
+            except Exception:
+                pass
+
+    def _on_infer_done(self, result: Dict[str, Any]) -> None:
+        self._infer_generating = False
+        timings = result.get("timings") or {}
+        bits: List[str] = []
+        try:
+            if timings.get("predicted_per_second"):
+                bits.append(f"{float(timings['predicted_per_second']):.2f} t/s")
+            if timings.get("prompt_per_second"):
+                bits.append(f"预填充 {float(timings['prompt_per_second']):.1f} t/s")
+            if timings.get("predicted_n"):
+                bits.append(f"{int(timings['predicted_n'])} tokens")
+        except Exception:
+            pass
+        self._append_chat(" [" + " | ".join(bits) + "]\n" if bits else "\n")
+        self._update_rpc_infer_states()
+        if self._aggregate_pending:
+            self._aggregate_pending = False
+            self._sync_aggregate_inference()
+
     # ---- 输出操作 -------------------------------------------------------
 
     def _copy_command(self) -> None:
@@ -3010,6 +5116,20 @@ class TunerApp:
         self.root.clipboard_clear()
         self.root.clipboard_append(self._ini_text)
         self._append_log("已复制预设 INI 到剪贴板。")
+
+    def _copy_aggregate(self) -> None:
+        if not self._aggregate_cmd:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self._aggregate_cmd)
+        self._append_log("已复制聚合启动命令到剪贴板。")
+
+    def _copy_local_command(self) -> None:
+        if not self._local_cmd_text:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self._local_cmd_text)
+        self._append_log("已复制本地启动命令（无 --rpc）到剪贴板。")
 
     def _write_preset(self) -> None:
         if self._cfg is None or self.model_info is None:
@@ -3091,6 +5211,58 @@ class TunerApp:
                     self._on_tune_cancel()
                 elif kind == "tune_err":
                     self._on_tune_err(message[1], message[2])
+                elif kind == "rpc_progress":
+                    done, total, found = message[1], message[2], message[3]
+                    self.rpc_summary_var.set(
+                        f"正在扫描 RPC 节点… 已探测 {done}/{total}，发现 {found} 个"
+                    )
+                elif kind == "rpc_health_ok":
+                    self._apply_rpc_health_results(message[1])
+                elif kind == "rpc_discover_ok":
+                    self._rpc_discovering = False
+                    nodes = message[1]
+                    self._merge_rpc_nodes(nodes)
+                    self._append_rpc_log(f"RPC 节点发现完成，共 {len(nodes)} 个。")
+                    self._update_rpc_infer_states()
+                elif kind == "rpc_discover_err":
+                    self._rpc_discovering = False
+                    self.rpc_summary_var.set("RPC 节点发现失败")
+                    self._append_rpc_log("RPC 节点发现失败: " + str(message[1]))
+                    self._update_rpc_infer_states()
+                elif kind == "rpc_srv_log":
+                    self._append_rpc_log(str(message[1]))
+                elif kind == "rpc_srv_status":
+                    self.rpc_server_status_var.set(str(message[1]))
+                elif kind == "rpc_srv_ok":
+                    self._on_rpc_server_ok(message[1])
+                elif kind == "rpc_srv_err":
+                    self._on_rpc_server_err(message[1], message[2])
+                elif kind == "infer_log":
+                    self._append_infer_log(str(message[1]))
+                elif kind == "infer_status":
+                    self.infer_status_var.set(str(message[1]))
+                elif kind == "infer_start_ok":
+                    self._on_infer_start_ok(message[1])
+                elif kind == "infer_start_err":
+                    self._on_infer_start_err(str(message[1]))
+                elif kind == "infer_cancelled":
+                    self._infer_starting = False
+                    self._infer_auto = False
+                    self._append_chat("--- 已取消启动推理服务 ---\n")
+                    self._update_rpc_infer_states()
+                elif kind == "infer_adjust_ready":
+                    self._on_infer_adjust_ready()
+                elif kind == "infer_token":
+                    self._append_chat(str(message[1]))
+                elif kind == "infer_done":
+                    self._on_infer_done(message[1])
+                elif kind == "infer_err":
+                    self._infer_generating = False
+                    self._append_chat("\n[推理失败] " + str(message[1]) + "\n")
+                    self._update_rpc_infer_states()
+                    if self._aggregate_pending:
+                        self._aggregate_pending = False
+                        self._sync_aggregate_inference()
         except queue.Empty:
             pass
         except Exception:
@@ -3110,10 +5282,40 @@ class TunerApp:
                 parent=self.root,
             ):
                 return
+        if self._infer_session is not None or self._infer_starting:
+            if not messagebox.askyesno(
+                "退出确认",
+                "推理服务正在运行，退出会终止该服务。确定退出吗？",
+                parent=self.root,
+            ):
+                return
+        if self._rpc_server_session is not None or self._rpc_server_starting:
+            if not messagebox.askyesno(
+                "退出确认",
+                "本机 RPC 服务正在运行，退出会终止该服务。确定退出吗？",
+                parent=self.root,
+            ):
+                return
         self._closing = True
+        self._infer_cancel_requested = True
+        self._rpc_monitor_stop.set()
+        self._rpc_monitor_wake.set()
+        self._cancel_aggregate_restart_job()
+        if self._rpc_server_session is not None:
+            try:
+                self._rpc_server_session.stop()
+                self._rpc_server_session = None
+            except Exception:
+                pass
         try:
             if self._tuner is not None:
                 self._tuner.cancel()
+        except Exception:
+            pass
+        try:
+            if self._infer_session is not None:
+                self._infer_session.stop()
+                self._infer_session = None
         except Exception:
             pass
         deadline = time.time() + 3.0
@@ -3136,7 +5338,8 @@ class TunerApp:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="llama.cpp 自动调优器：按模型/上下文/硬件自动跑分并生成配置。"
+        description="llama.cpp 自动调优器：按模型/上下文/硬件自动跑分并生成配置，"
+        "支持 RPC 节点自动发现、聚合启动与模型推理。"
     )
     parser.add_argument("--cli", action="store_true", help="使用命令行模式，不打开界面")
     parser.add_argument("--model", help="GGUF 模型路径")
@@ -3159,6 +5362,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch", type=int, default=2048, help="batch 大小")
     parser.add_argument("--write-ini", help="把结果写入指定 INI 文件")
     parser.add_argument("--section", help="预设 INI 分组名")
+
+    rpc_group = parser.add_argument_group("RPC 节点发现与聚合")
+    rpc_group.add_argument("--rpc", default="", help="RPC 端点列表 host:port[,host:port...]，聚合启动")
+    rpc_group.add_argument("--auto-rpc", action="store_true", help="自动发现并聚合全部可用 RPC 节点")
+    rpc_group.add_argument("--discover-rpc", action="store_true", help="仅发现并列出 RPC 节点后退出")
+    rpc_group.add_argument("--rpc-subnet", help="扫描的 CIDR 子网，逗号分隔；默认自动本机 /24")
+    rpc_group.add_argument("--rpc-port", default=str(DEFAULT_RPC_PORT), help="扫描端口，逗号分隔")
+    rpc_group.add_argument("--rpc-hosts", help="额外探测的主机列表 host[:port]")
+    rpc_group.add_argument("--rpc-file", help=f"RPC 节点清单文件（默认 {NODES_FILE}）")
+    rpc_group.add_argument("--rpc-timeout", type=float, default=0.45, help="RPC 握手探测超时秒数")
+    rpc_group.add_argument("--no-scan-subnet", action="store_true", help="不扫描局域网子网，仅探测指定主机")
+
+    infer_group = parser.add_argument_group("模型推理")
+    infer_group.add_argument("--infer", action="store_true", help="启动常驻推理服务并进入推理")
+    infer_group.add_argument("--load-ini", help="从模型预设 INI 加载配置，跳过调优直接启动")
+    infer_group.add_argument("--prompt", help="单次推理提示词（配合 --infer）")
+    infer_group.add_argument("--chat", action="store_true", help="单次提示使用 /v1/chat/completions 对话接口")
+    infer_group.add_argument("--host", default="127.0.0.1", help="推理服务监听地址")
+    infer_group.add_argument("--port", type=int, default=8080, help="推理服务 HTTP 端口（0 表示自动分配）")
+    infer_group.add_argument("--temp", type=float, default=0.7, help="推理温度")
+    infer_group.add_argument("--top-p", type=float, default=0.9, help="推理 top_p")
+    infer_group.add_argument("--max-tokens", type=int, default=512, help="最大生成 token 数")
+    infer_group.add_argument("--no-webui", action="store_true", help="关闭 llama-server 内置 WebUI")
     return parser
 
 
@@ -3182,17 +5408,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     root = tk.Tk()
     try:
-        root.minsize(1120, 720)
+        root.minsize(1180, 840)
         try:
             screen_w = root.winfo_screenwidth()
             screen_h = root.winfo_screenheight()
-            width = min(1240, max(1120, screen_w - 80))
-            height = min(900, max(740, screen_h - 120))
+            width = min(1340, max(1180, screen_w - 80))
+            height = min(1020, max(860, screen_h - 100))
             x = max(0, (screen_w - width) // 2)
             y = max(0, (screen_h - height) // 2)
             root.geometry(f"{width}x{height}+{x}+{y}")
         except Exception:
-            root.geometry("1240x900")
+            root.geometry("1340x1020")
         TunerApp(root)
         root.mainloop()
     except Exception as exc:  # noqa: BLE001

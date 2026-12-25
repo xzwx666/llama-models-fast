@@ -7,3 +7,7 @@ venv/
 .vscode/
 .DS_Store
 Thumbs.db
+
+.workbuddy/
+reports/
+rpc_node_config.json

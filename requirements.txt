@@ -22,3 +22,15 @@
 #   cublasLt64_13.dll and cudart64_13.dll. If they are missing,
 #   `llama-server --list-devices` may show no devices and the tuner will fall
 #   back to CPU tuning.
+#
+# Optional external dependencies (RPC distributed inference)
+# ----------------------------------------------------------
+# - llama.cpp built with -DGGML_RPC=ON on both the main host and worker hosts:
+#   llama-server / llama-server.exe (main host) and rpc-server.exe or
+#   ggml-rpc-server (worker hosts), plus ggml-rpc.dll / librpc backend.
+# - Worker hosts listening on a reachable address (e.g. -H 0.0.0.0 -p 50052)
+#   with the TCP port allowed through the firewall.
+# - Compatible ggml-rpc protocol versions between main host and workers;
+#   the RPC protocol has no authentication or encryption (trusted LAN only).
+# - Internal modules shipped alongside llama_autotune.py:
+#   llama_rpc.py (RPC discovery/aggregation) and llama_infer.py (inference).
