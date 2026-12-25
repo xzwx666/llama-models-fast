@@ -6,7 +6,7 @@
 
 同时支持自动发现局域网内的 `rpc-server` / `ggml-rpc-server` 节点，把多个节点聚合成 `--rpc` 端点列表，与推荐配置一起启动常驻推理服务，并直接进行对话 / 文本补全推理。
 
-![自动调优器界面](docs/llama_autotune_ui.png)
+![自动调优器界面](docs/llama_autotune_ui_v1.1.1.png)
 
 ## 特点
 
@@ -322,7 +322,7 @@ llama-models-fast/
 ├─ run_llama_autotune.sh       # Linux / macOS 启动脚本
 ├─ requirements.txt            # Python / 外部依赖说明
 ├─ docs/
-│  └─ llama_autotune_ui.png    # 界面截图
+│  └─ llama_autotune_ui_v1.1.1.png  # 界面截图
 ├─ README.md
 ├─ LICENSE
 ├─ .gitattributes
